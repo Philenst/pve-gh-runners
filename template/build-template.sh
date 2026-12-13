@@ -6,7 +6,7 @@
 # LXC container, trimmed to the tool groups in --groups: it runs the
 # actions/runner-images provisioning scripts in the same order and with the
 # same environment as GitHub's Packer template, plus the changes unprivileged
-# LXC needs. The default groups take about an hour and 20-25 GB; --groups all
+# LXC needs. The default groups take well under an hour and roughly 10 GB; --groups all
 # (GitHub's complete image) takes 2-4 hours and ~70 GB.
 # --minimal builds a small Ubuntu 26.04 template instead (runner, git, Docker,
 # gh, Python) in a few minutes.
@@ -20,7 +20,7 @@
 #   --vmid N              VMID for the template (required)
 #   --orchestrator-url U  URL runner containers use to reach pve-gh-runners' runner_listen (required)
 #   --groups LIST         tool groups to install, comma-separated, or "all" for GitHub's
-#                         complete image (default: toolcache,cloud,dotnet,docker,compilers).
+#                         complete image (default: toolcache,dotnet,docker,compilers).
 #                         Groups: toolcache (Python/PyPy/Node/Go/Ruby/CodeQL for setup-*),
 #                         cloud (Azure/AWS/Google CLIs, Az PowerShell), dotnet, docker,
 #                         compilers (clang, gcc, gfortran, cmake, ninja), android, haskell,
@@ -31,6 +31,9 @@
 #                         Copilot CLI). Git, gh, PowerShell and the apt basics are always in.
 #   --dotnet-versions V   .NET SDK channels, comma-separated, or "all" for GitHub's list
 #                         (8.0,9.0,10.0,11.0) (default: 10.0)
+#   --toolcache-tools LIST
+#                         tool cache tools, comma-separated, or "all"
+#                         (python, pypy, node, go, ruby, codeql; default: python,pypy,node,go)
 #   --toolcache-versions latest|all
 #                         tool cache: only the newest version of each tool (default), or
 #                         GitHub's full set (Python 3.11-3.15, Node 22/24/26, Go 1.25-1.27, ...)
@@ -66,9 +69,10 @@ IMAGES_PIN=c0ba054dfb3d1a8c4d74e4b0e854bf8b92173b09
 
 VMID="" URL="" STORAGE=local-lvm DISK="" CORES="" MEMORY="" BRIDGE=vmbr0 VLAN="" OSTEMPLATE="" TMPL_STORAGE=local
 MINIMAL=0 DOCKER=1 EXTRA="" RUNNER_VERSION="" TAG=gh-runner FIREWALL=1 RESUME=0 IMAGES_REF=$IMAGES_PIN TOKEN_FILE=""
-DEFAULT_GROUPS=toolcache,cloud,dotnet,docker,compilers
+DEFAULT_GROUPS=toolcache,dotnet,docker,compilers
 ALL_GROUPS=toolcache,cloud,dotnet,docker,compilers,android,haskell,swift,java,browsers,languages,services,devops
-GROUPS_ARG="" DOTNET_VERSIONS=10.0 SLIM=1 TOOLCACHE=latest
+GROUPS_ARG="" DOTNET_VERSIONS=10.0 SLIM=1 TOOLCACHE=latest TC_TOOLS=python,pypy,node,go
+ALL_TC_TOOLS=python,pypy,node,go,ruby,codeql
 HERE=$(cd "$(dirname "$0")" && pwd)
 FULL=0
 ARGS="$*"
@@ -97,8 +101,9 @@ while [ $# -gt 0 ]; do
     --groups) GROUPS_ARG=$2; shift 2 ;;
     --no-slim) SLIM=0; shift ;;
     --toolcache-versions) TOOLCACHE=$2; shift 2 ;;
+    --toolcache-tools) TC_TOOLS=$2; shift 2 ;;
     --dotnet-versions) DOTNET_VERSIONS=$2; shift 2 ;;
-    -h|--help) sed -n '2,63p' "$0"; exit 0 ;;
+    -h|--help) sed -n '2,66p' "$0"; exit 0 ;;
     *) echo "unknown option $1" >&2; exit 2 ;;
   esac
 done
@@ -110,6 +115,10 @@ command -v pct >/dev/null || die "run this on a Proxmox VE node"
 case "$IMAGES_REF" in *[!A-Za-z0-9._/-]*) die "invalid --images-ref" ;; esac
 case "$DOTNET_VERSIONS" in all|[0-9]*) ;; *) die "invalid --dotnet-versions" ;; esac
 case "$TOOLCACHE" in latest|all) ;; *) die "--toolcache-versions must be latest or all" ;; esac
+[ "$TC_TOOLS" = all ] && TC_TOOLS=$ALL_TC_TOOLS
+for t in ${TC_TOOLS//,/ }; do
+  case ",$ALL_TC_TOOLS," in *",$t,"*) ;; *) die "unknown --toolcache-tools entry '$t' (known: $ALL_TC_TOOLS, or all)" ;; esac
+done
 case "$DOTNET_VERSIONS" in *[!0-9.,]*) [ "$DOTNET_VERSIONS" = all ] || die "invalid --dotnet-versions" ;; esac
 # Validated again on --resume, where the saved selection is used.
 check_groups() {
@@ -210,6 +219,7 @@ if [ "$RESUME" = 1 ]; then
   fi
   if ct test -f /var/lib/ghr-build/slim; then SLIM=$(ct cat /var/lib/ghr-build/slim); fi
   if ct test -f /var/lib/ghr-build/toolcache; then TOOLCACHE=$(ct cat /var/lib/ghr-build/toolcache); fi
+  if ct test -f /var/lib/ghr-build/toolcache-tools; then TC_TOOLS=$(ct cat /var/lib/ghr-build/toolcache-tools); fi
 else
   if pct status "$VMID" >/dev/null 2>&1; then die "VMID $VMID already exists (use --resume to continue a failed build)"; fi
 
@@ -230,7 +240,7 @@ else
   [ -n "$VLAN" ] && NET="$NET,tag=$VLAN"
   FEATURES="nesting=1"
   [ "$DOCKER" = 1 ] && FEATURES="nesting=1,keyctl=1"
-  KIND="GitHub ubuntu-26.04 image (runner-images $IMAGES_REF; groups ${GROUPS_ARG:-$DEFAULT_GROUPS}; .NET $DOTNET_VERSIONS; tool cache $TOOLCACHE)"
+  KIND="GitHub ubuntu-26.04 image (runner-images $IMAGES_REF; groups ${GROUPS_ARG:-$DEFAULT_GROUPS}; .NET $DOTNET_VERSIONS; tool cache $TC_TOOLS, $TOOLCACHE)"
   [ "$MINIMAL" = 1 ] && KIND="minimal Ubuntu 26.04"
 
   echo "==> creating $VMID from $OSTEMPLATE: $KIND, actions/runner $RUNNER_VERSION"
@@ -252,6 +262,7 @@ else
   put /var/lib/ghr-build/dotnet-versions "$DOTNET_VERSIONS"
   put /var/lib/ghr-build/slim "$SLIM"
   put /var/lib/ghr-build/toolcache "$TOOLCACHE"
+  put /var/lib/ghr-build/toolcache-tools "$TC_TOOLS"
 fi
 
 if [ "$MINIMAL" = 0 ]; then
@@ -374,15 +385,17 @@ for kv in \
   devops:install-container-tools.sh devops:install-kubernetes-tools.sh devops:install-bazel.sh devops:install-packer.sh \
   devops:install-vcpkg.sh devops:install-yq.sh devops:install-homebrew.sh devops:install-awf.sh devops:install-copilot-cli.sh
 do GROUP_OF[${kv#*:}]=${kv%%:*}; done
-wanted() { # wanted SCRIPT: is its group selected?
-  local g=${GROUP_OF[$1]:-}
+wanted() { # wanted SCRIPT: is its group (and, for tool cache scripts, its tool) selected?
+  local g=${GROUP_OF[$1]:-} t=""
+  case "$1" in install-ruby.sh) t=ruby ;; install-codeql-bundle.sh) t=codeql ;; install-pypy.sh) t=pypy ;; esac
+  if [ -n "$t" ]; then case ",$TC_TOOLS," in *",$t,"*) ;; *) return 1 ;; esac; fi
   [ -z "$g" ] && return 0
   case ",$GROUPS_SEL," in *",$g,"*) return 0 ;; esac
   return 1
 }
 FULL=0
-[ "$GROUPS_SEL" = "$ALL_GROUPS" ] && [ "$DOTNET_VERSIONS" = all ] && [ "$TOOLCACHE" = all ] && FULL=1
-echo "==> groups: $GROUPS_SEL; .NET: $DOTNET_VERSIONS; tool cache: $TOOLCACHE"
+[ "$GROUPS_SEL" = "$ALL_GROUPS" ] && [ "$DOTNET_VERSIONS" = all ] && [ "$TOOLCACHE" = all ] && [ "$TC_TOOLS" = "$ALL_TC_TOOLS" ] && FULL=1
+echo "==> groups: $GROUPS_SEL; .NET: $DOTNET_VERSIONS; tool cache: $TC_TOOLS ($TOOLCACHE)"
 MAIN_BATCH=$(echo "$KNOWN" | tr ' ' '\n' | sed -n '/^install-actions-cache.sh$/,/^install-ninja.sh$/p')
 
 step fetch-runner-images "
@@ -441,7 +454,13 @@ EOF
 up() { # up "VARS" script...
   local vars="DEBIAN_FRONTEND=noninteractive $1" s; shift
   for s in "$@"; do
-    if ! wanted "$s"; then echo "==> $s: skipped (group ${GROUP_OF[$s]} not selected)"; continue; fi
+    if ! wanted "$s"; then
+      case ",$GROUPS_SEL," in
+        *",${GROUP_OF[$s]},"*) echo "==> $s: skipped (not in --toolcache-tools)" ;;
+        *) echo "==> $s: skipped (group ${GROUP_OF[$s]} not selected)" ;;
+      esac
+      continue
+    fi
     case "$s" in
       *.ps1) step "$s" "cd /var/tmp/ghr-build && sudo sh -c '$vars pwsh -f $IG/installers/$s'" ;;
       *)     step "$s" "cd /var/tmp/ghr-build && sudo sh -c '$vars $IG/installers/$s'" ;;
@@ -464,15 +483,22 @@ mv $IG/installers/toolset.json.new $IG/installers/toolset.json
 jq -c .dotnet.versions $IG/installers/toolset.json
 "
 fi
-if [ "$TOOLCACHE" = latest ] && wanted Install-Toolset.ps1; then
-  # Keep the newest version of each tool (upstream lists them oldest first) and
-  # point any default at it. install-ruby/pypy, Install-Toolset, Configure-Toolset
-  # and the tests all read this list.
-  step toolcache-versions "$(cat <<'EOF'
+if wanted Install-Toolset.ps1 && { [ "$TOOLCACHE" = latest ] || [ "$TC_TOOLS" != "$ALL_TC_TOOLS" ]; }; then
+  # install-ruby/pypy/codeql, Install-Toolset, Configure-Toolset and the tool
+  # cache tests all read toolset.json: drop unselected tools there, and with
+  # "latest" keep the newest version of each (listed oldest first), pointing any
+  # default at it.
+  step toolcache-config "TC_TOOLS=$TC_TOOLS TOOLCACHE=$TOOLCACHE
+$(cat <<'EOF'
 t=/imagegeneration/installers/toolset.json
-jq '.toolcache |= map(if (.versions | length) > 1
-      then .versions = [.versions[-1]] | (if has("default") then .default = .versions[0] else . end)
-      else . end)' $t > $t.new
+jq --arg keep "$TC_TOOLS" --arg latest "$TOOLCACHE" '
+  ($keep | ascii_downcase | split(",")) as $k
+  | .toolcache |= map(select((.name | ascii_downcase) as $n | $k | index($n)))
+  | if $latest == "latest" then
+      .toolcache |= map(if (.versions | length) > 1
+        then .versions = [.versions[-1]] | (if has("default") then .default = .versions[0] else . end)
+        else . end)
+    else . end' $t > $t.new
 mv $t.new $t
 jq -c '.toolcache[] | {name, versions, default}' $t
 EOF

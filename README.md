@@ -47,14 +47,14 @@ By default this builds **GitHub's own `ubuntu-latest` image (Ubuntu 26.04), trim
 
 | `--groups` | Contents |
 |---|---|
-| `toolcache` | Python, PyPy, Node, Go, Ruby, CodeQL in `/opt/hostedtoolcache`, so `setup-*` actions work offline. Only the newest version of each (e.g. Python 3.15, Node 26, Go 1.27, Ruby 4.0); `--toolcache-versions all` installs GitHub's full set, and other versions are downloaded by `setup-*` when a job asks for them |
-| `cloud` | Azure CLI + DevOps, Az PowerShell, AWS CLI/SAM, Google Cloud CLI, azcopy, Bicep |
+| `toolcache` | Python, PyPy, Node and Go in `/opt/hostedtoolcache`, so `setup-*` actions work offline. Only the newest version of each (Python 3.15, PyPy 3.11, Node 26, Go 1.27); `--toolcache-versions all` installs GitHub's full set, and other versions are downloaded by `setup-*` when a job asks for them. `--toolcache-tools` adds `ruby` and `codeql` (or `all`) |
+| `cloud` | Azure CLI + DevOps, Az PowerShell, AWS CLI/SAM, Google Cloud CLI, azcopy, Bicep (not installed by default) |
 | `dotnet` | .NET SDKs from `--dotnet-versions` (default `10.0`, the LTS release; `all` = GitHub's 8, 9, 10, 11) |
 | `docker` | Docker Engine, Compose, Buildx |
 | `compilers` | clang, gcc, gfortran (several versions each), CMake, Ninja |
 | `android`, `haskell`, `swift`, `java`, `browsers`, `languages`, `services`, `devops` | not installed by default |
 
-The default is `toolcache,cloud,dotnet,docker,compilers`, which takes about an hour and 20–25 GB (default rootfs 50 GB). Git, `gh`, PowerShell and GitHub's common apt packages are always installed. `--groups all --dotnet-versions all --toolcache-versions all` builds GitHub's complete image, which takes 2–4 hours and ~70 GB (rootfs 100 GB), and runs GitHub's software report and full test suite. Use linked clones (LVM-thin, ZFS, Ceph); a full clone would copy the template for every job.
+The default is `toolcache,dotnet,docker,compilers`, which takes well under an hour and roughly 10 GB (default rootfs 50 GB). Git, `gh`, PowerShell and GitHub's common apt packages are always installed. `--groups all --dotnet-versions all --toolcache-versions all --toolcache-tools all` builds GitHub's complete image, which takes 2–4 hours and ~70 GB (rootfs 100 GB), and runs GitHub's software report and full test suite. Use linked clones (LVM-thin, ZFS, Ceph); a full clone would copy the template for every job.
 - The template is made as small as possible at the end of the build. Caches and build leftovers are removed, and freed blocks are discarded with `pct fstrim` (on thin storage, deleted files otherwise keep their space). By default, docs, man pages and Docker's pre-pulled images (Dependabot and agentic-workflow images, about 5 GB, pulled on demand by jobs that use them) are removed too; `--no-slim` keeps them. With linked clones, template size barely affects how fast runners start, but it saves disk space and speeds up full clones, migration and backups.
 - `--github-token-file` is optional but recommended. GitHub's scripts make many anonymous GitHub API calls, which are limited to 60 per hour per IP. The token is only sent to `api.github.com` and is removed from the template afterwards. A fine-grained token with no permissions is enough.
 - A build that fails part-way (usually a download) can be continued with `--resume`. On storage with snapshots (LVM-thin, ZFS, Ceph) it first rolls back the step that failed, because most of GitHub's scripts cannot run twice.
