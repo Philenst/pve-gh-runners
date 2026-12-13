@@ -31,6 +31,9 @@
 #                         Copilot CLI). Git, gh, PowerShell and the apt basics are always in.
 #   --dotnet-versions V   .NET SDK channels, comma-separated, or "all" for GitHub's list
 #                         (8.0,9.0,10.0,11.0) (default: 10.0)
+#   --toolcache-versions latest|all
+#                         tool cache: only the newest version of each tool (default), or
+#                         GitHub's full set (Python 3.11-3.15, Node 22/24/26, Go 1.25-1.27, ...)
 #   --minimal             small template instead of the GitHub image
 #   --no-slim             keep docs, man pages and Docker's pre-pulled images (Dependabot,
 #                         agentic workflows; ~5 GB, otherwise pulled by the jobs that use
@@ -65,7 +68,7 @@ VMID="" URL="" STORAGE=local-lvm DISK="" CORES="" MEMORY="" BRIDGE=vmbr0 VLAN=""
 MINIMAL=0 DOCKER=1 EXTRA="" RUNNER_VERSION="" TAG=gh-runner FIREWALL=1 RESUME=0 IMAGES_REF=$IMAGES_PIN TOKEN_FILE=""
 DEFAULT_GROUPS=toolcache,cloud,dotnet,docker,compilers
 ALL_GROUPS=toolcache,cloud,dotnet,docker,compilers,android,haskell,swift,java,browsers,languages,services,devops
-GROUPS_ARG="" DOTNET_VERSIONS=10.0 SLIM=1
+GROUPS_ARG="" DOTNET_VERSIONS=10.0 SLIM=1 TOOLCACHE=latest
 HERE=$(cd "$(dirname "$0")" && pwd)
 FULL=0
 ARGS="$*"
@@ -93,8 +96,9 @@ while [ $# -gt 0 ]; do
     --runner-version) RUNNER_VERSION=${2#v}; shift 2 ;;
     --groups) GROUPS_ARG=$2; shift 2 ;;
     --no-slim) SLIM=0; shift ;;
+    --toolcache-versions) TOOLCACHE=$2; shift 2 ;;
     --dotnet-versions) DOTNET_VERSIONS=$2; shift 2 ;;
-    -h|--help) sed -n '2,60p' "$0"; exit 0 ;;
+    -h|--help) sed -n '2,63p' "$0"; exit 0 ;;
     *) echo "unknown option $1" >&2; exit 2 ;;
   esac
 done
@@ -105,6 +109,7 @@ command -v pct >/dev/null || die "run this on a Proxmox VE node"
 [ -z "$TOKEN_FILE" ] || [ -r "$TOKEN_FILE" ] || die "cannot read $TOKEN_FILE"
 case "$IMAGES_REF" in *[!A-Za-z0-9._/-]*) die "invalid --images-ref" ;; esac
 case "$DOTNET_VERSIONS" in all|[0-9]*) ;; *) die "invalid --dotnet-versions" ;; esac
+case "$TOOLCACHE" in latest|all) ;; *) die "--toolcache-versions must be latest or all" ;; esac
 case "$DOTNET_VERSIONS" in *[!0-9.,]*) [ "$DOTNET_VERSIONS" = all ] || die "invalid --dotnet-versions" ;; esac
 # Validated again on --resume, where the saved selection is used.
 check_groups() {
@@ -204,6 +209,7 @@ if [ "$RESUME" = 1 ]; then
     DOTNET_VERSIONS=$(ct cat /var/lib/ghr-build/dotnet-versions)
   fi
   if ct test -f /var/lib/ghr-build/slim; then SLIM=$(ct cat /var/lib/ghr-build/slim); fi
+  if ct test -f /var/lib/ghr-build/toolcache; then TOOLCACHE=$(ct cat /var/lib/ghr-build/toolcache); fi
 else
   if pct status "$VMID" >/dev/null 2>&1; then die "VMID $VMID already exists (use --resume to continue a failed build)"; fi
 
@@ -224,7 +230,7 @@ else
   [ -n "$VLAN" ] && NET="$NET,tag=$VLAN"
   FEATURES="nesting=1"
   [ "$DOCKER" = 1 ] && FEATURES="nesting=1,keyctl=1"
-  KIND="GitHub ubuntu-26.04 image (runner-images $IMAGES_REF; groups ${GROUPS_ARG:-$DEFAULT_GROUPS}; .NET $DOTNET_VERSIONS)"
+  KIND="GitHub ubuntu-26.04 image (runner-images $IMAGES_REF; groups ${GROUPS_ARG:-$DEFAULT_GROUPS}; .NET $DOTNET_VERSIONS; tool cache $TOOLCACHE)"
   [ "$MINIMAL" = 1 ] && KIND="minimal Ubuntu 26.04"
 
   echo "==> creating $VMID from $OSTEMPLATE: $KIND, actions/runner $RUNNER_VERSION"
@@ -245,6 +251,7 @@ else
   put /var/lib/ghr-build/groups "${GROUPS_ARG:-$DEFAULT_GROUPS}"
   put /var/lib/ghr-build/dotnet-versions "$DOTNET_VERSIONS"
   put /var/lib/ghr-build/slim "$SLIM"
+  put /var/lib/ghr-build/toolcache "$TOOLCACHE"
 fi
 
 if [ "$MINIMAL" = 0 ]; then
@@ -374,8 +381,8 @@ wanted() { # wanted SCRIPT: is its group selected?
   return 1
 }
 FULL=0
-[ "$GROUPS_SEL" = "$ALL_GROUPS" ] && [ "$DOTNET_VERSIONS" = all ] && FULL=1
-echo "==> groups: $GROUPS_SEL; .NET: $DOTNET_VERSIONS"
+[ "$GROUPS_SEL" = "$ALL_GROUPS" ] && [ "$DOTNET_VERSIONS" = all ] && [ "$TOOLCACHE" = all ] && FULL=1
+echo "==> groups: $GROUPS_SEL; .NET: $DOTNET_VERSIONS; tool cache: $TOOLCACHE"
 MAIN_BATCH=$(echo "$KNOWN" | tr ' ' '\n' | sed -n '/^install-actions-cache.sh$/,/^install-ninja.sh$/p')
 
 step fetch-runner-images "
@@ -456,6 +463,20 @@ jq --argjson v '$(printf '%s' "$DOTNET_VERSIONS" | sed 's/[^,][^,]*/"&"/g; s/^/[
 mv $IG/installers/toolset.json.new $IG/installers/toolset.json
 jq -c .dotnet.versions $IG/installers/toolset.json
 "
+fi
+if [ "$TOOLCACHE" = latest ] && wanted Install-Toolset.ps1; then
+  # Keep the newest version of each tool (upstream lists them oldest first) and
+  # point any default at it. install-ruby/pypy, Install-Toolset, Configure-Toolset
+  # and the tests all read this list.
+  step toolcache-versions "$(cat <<'EOF'
+t=/imagegeneration/installers/toolset.json
+jq '.toolcache |= map(if (.versions | length) > 1
+      then .versions = [.versions[-1]] | (if has("default") then .default = .versions[0] else . end)
+      else . end)' $t > $t.new
+mv $t.new $t
+jq -c '.toolcache[] | {name, versions, default}' $t
+EOF
+)"
 fi
 # shellcheck disable=SC2086
 up "$H $I $D" $MAIN_BATCH
