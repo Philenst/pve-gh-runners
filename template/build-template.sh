@@ -2,10 +2,12 @@
 # Build the LXC template that pve-gh-runners clones for every job.
 # Run as root on a Proxmox VE node.
 #
-# By default this rebuilds GitHub's own `ubuntu-latest` image (Ubuntu 26.04) in
-# an LXC container: it runs the actions/runner-images provisioning scripts in
-# the same order and with the same environment as GitHub's Packer template,
-# plus the changes unprivileged LXC needs. Expect 2-4 hours and ~70 GB.
+# By default this builds GitHub's own `ubuntu-latest` image (Ubuntu 26.04) in an
+# LXC container, trimmed to the tool groups in --groups: it runs the
+# actions/runner-images provisioning scripts in the same order and with the
+# same environment as GitHub's Packer template, plus the changes unprivileged
+# LXC needs. The default groups take about an hour and 20-25 GB; --groups all
+# (GitHub's complete image) takes 2-4 hours and ~70 GB.
 # --minimal builds a small Ubuntu 26.04 template instead (runner, git, Docker,
 # gh, Python) in a few minutes.
 #
@@ -17,10 +19,22 @@
 # Options:
 #   --vmid N              VMID for the template (required)
 #   --orchestrator-url U  URL runner containers use to reach pve-gh-runners' runner_listen (required)
-#   --minimal             small template instead of the full GitHub image
+#   --groups LIST         tool groups to install, comma-separated, or "all" for GitHub's
+#                         complete image (default: toolcache,cloud,dotnet,docker,compilers).
+#                         Groups: toolcache (Python/PyPy/Node/Go/Ruby/CodeQL for setup-*),
+#                         cloud (Azure/AWS/Google CLIs, Az PowerShell), dotnet, docker,
+#                         compilers (clang, gcc, gfortran, cmake, ninja), android, haskell,
+#                         swift, java (JDKs, Maven, Gradle, Kotlin), browsers (Chrome,
+#                         Firefox, Edge, Selenium), languages (system Node, Python+pipx,
+#                         Rust, PHP), services (MySQL, PostgreSQL, Apache, Nginx), devops
+#                         (Podman, Kubernetes tools, Bazel, Packer, vcpkg, yq, Homebrew,
+#                         Copilot CLI). Git, gh, PowerShell and the apt basics are always in.
+#   --dotnet-versions V   .NET SDK channels, comma-separated, or "all" for GitHub's list
+#                         (8.0,9.0,10.0,11.0) (default: 10.0)
+#   --minimal             small template instead of the GitHub image
 #   --no-docker           with --minimal: skip Docker
 #   --storage S           rootfs storage (default: local-lvm)
-#   --disk GB             rootfs size in GB (default: 100, or 20 with --minimal)
+#   --disk GB             rootfs size in GB (default: 50; 100 with --groups all; 20 with --minimal)
 #   --cores N             cores while building (default: 8, or 2 with --minimal)
 #   --memory MB           memory while building (default: 16384, or 4096 with --minimal)
 #   --bridge B            network bridge (default: vmbr0)
@@ -45,6 +59,9 @@ IMAGES_PIN=c0ba054dfb3d1a8c4d74e4b0e854bf8b92173b09
 
 VMID="" URL="" STORAGE=local-lvm DISK="" CORES="" MEMORY="" BRIDGE=vmbr0 VLAN="" OSTEMPLATE="" TMPL_STORAGE=local
 MINIMAL=0 DOCKER=1 EXTRA="" RUNNER_VERSION="" TAG=gh-runner FIREWALL=1 RESUME=0 IMAGES_REF=$IMAGES_PIN TOKEN_FILE=""
+DEFAULT_GROUPS=toolcache,cloud,dotnet,docker,compilers
+ALL_GROUPS=toolcache,cloud,dotnet,docker,compilers,android,haskell,swift,java,browsers,languages,services,devops
+GROUPS_ARG="" DOTNET_VERSIONS=10.0
 HERE=$(cd "$(dirname "$0")" && pwd)
 ARGS="$*"
 
@@ -69,7 +86,9 @@ while [ $# -gt 0 ]; do
     --no-firewall) FIREWALL=0; shift ;;
     --extra-packages) EXTRA=$2; shift 2 ;;
     --runner-version) RUNNER_VERSION=${2#v}; shift 2 ;;
-    -h|--help) sed -n '2,39p' "$0"; exit 0 ;;
+    --groups) GROUPS_ARG=$2; shift 2 ;;
+    --dotnet-versions) DOTNET_VERSIONS=$2; shift 2 ;;
+    -h|--help) sed -n '2,56p' "$0"; exit 0 ;;
     *) echo "unknown option $1" >&2; exit 2 ;;
   esac
 done
@@ -79,7 +98,20 @@ command -v pct >/dev/null || die "run this on a Proxmox VE node"
 [ "$DOCKER" = 1 ] || [ "$MINIMAL" = 1 ] || die "--no-docker needs --minimal (GitHub's image includes Docker)"
 [ -z "$TOKEN_FILE" ] || [ -r "$TOKEN_FILE" ] || die "cannot read $TOKEN_FILE"
 case "$IMAGES_REF" in *[!A-Za-z0-9._/-]*) die "invalid --images-ref" ;; esac
-if [ "$MINIMAL" = 1 ]; then : "${DISK:=20}" "${CORES:=2}" "${MEMORY:=4096}"; else : "${DISK:=100}" "${CORES:=8}" "${MEMORY:=16384}"; fi
+case "$DOTNET_VERSIONS" in all|[0-9]*) ;; *) die "invalid --dotnet-versions" ;; esac
+case "$DOTNET_VERSIONS" in *[!0-9.,]*) [ "$DOTNET_VERSIONS" = all ] || die "invalid --dotnet-versions" ;; esac
+# Validated again on --resume, where the saved selection is used.
+check_groups() {
+  local g
+  [ "$1" = all ] && return 0
+  for g in ${1//,/ }; do
+    case ",$ALL_GROUPS," in *",$g,"*) ;; *) die "unknown group '$g' (known: $ALL_GROUPS, or all)" ;; esac
+  done
+}
+[ -z "$GROUPS_ARG" ] || check_groups "$GROUPS_ARG"
+if [ "$MINIMAL" = 1 ]; then : "${DISK:=20}" "${CORES:=2}" "${MEMORY:=4096}"
+elif [ "$GROUPS_ARG" = all ]; then : "${DISK:=100}" "${CORES:=8}" "${MEMORY:=16384}"
+else : "${DISK:=50}" "${CORES:=8}" "${MEMORY:=16384}"; fi
 
 DARCH=$(dpkg --print-architecture)
 case "$DARCH" in
@@ -160,6 +192,11 @@ if [ "$RESUME" = 1 ]; then
   MINIMAL=$(ct cat /var/lib/ghr-build/mode)
   DOCKER=$(ct cat /var/lib/ghr-build/docker)
   EXTRA=$(ct cat /var/lib/ghr-build/extra)
+  # Builds started before groups existed have no saved selection: use the options given.
+  if ct test -f /var/lib/ghr-build/groups; then
+    GROUPS_ARG=$(ct cat /var/lib/ghr-build/groups)
+    DOTNET_VERSIONS=$(ct cat /var/lib/ghr-build/dotnet-versions)
+  fi
 else
   if pct status "$VMID" >/dev/null 2>&1; then die "VMID $VMID already exists (use --resume to continue a failed build)"; fi
 
@@ -180,7 +217,7 @@ else
   [ -n "$VLAN" ] && NET="$NET,tag=$VLAN"
   FEATURES="nesting=1"
   [ "$DOCKER" = 1 ] && FEATURES="nesting=1,keyctl=1"
-  KIND="GitHub ubuntu-26.04 image (runner-images $IMAGES_REF)"
+  KIND="GitHub ubuntu-26.04 image (runner-images $IMAGES_REF; groups ${GROUPS_ARG:-$DEFAULT_GROUPS}; .NET $DOTNET_VERSIONS)"
   [ "$MINIMAL" = 1 ] && KIND="minimal Ubuntu 26.04"
 
   echo "==> creating $VMID from $OSTEMPLATE: $KIND, actions/runner $RUNNER_VERSION"
@@ -198,6 +235,8 @@ else
   put /var/lib/ghr-build/mode "$MINIMAL"
   put /var/lib/ghr-build/docker "$DOCKER"
   put /var/lib/ghr-build/extra "$EXTRA"
+  put /var/lib/ghr-build/groups "${GROUPS_ARG:-$DEFAULT_GROUPS}"
+  put /var/lib/ghr-build/dotnet-versions "$DOTNET_VERSIONS"
 fi
 
 if [ "$MINIMAL" = 0 ]; then
@@ -297,6 +336,38 @@ install-python.sh install-zstd.sh install-ninja.sh
 install-docker.sh Install-Toolset.ps1 Configure-Toolset.ps1 install-pipx-packages.sh install-homebrew.sh
 configure-snap.sh list-dpkg.sh cleanup.sh configure-system.sh post-build-validation.sh"
 known_sorted() { echo "$KNOWN" | tr ' ' '\n' | sed '/^$/d' | sort -u; }
+
+GROUPS_SEL=${GROUPS_ARG:-$DEFAULT_GROUPS}
+[ "$GROUPS_SEL" = all ] && GROUPS_SEL=$ALL_GROUPS
+check_groups "$GROUPS_SEL"
+# Which group each optional script belongs to; scripts not listed always run.
+declare -A GROUP_OF=()
+for kv in \
+  toolcache:install-codeql-bundle.sh toolcache:install-pypy.sh toolcache:install-ruby.sh \
+  toolcache:Install-Toolset.ps1 toolcache:Configure-Toolset.ps1 \
+  cloud:Install-PowerShellAzModules.ps1 cloud:install-azcopy.sh cloud:install-azure-cli.sh \
+  cloud:install-azure-devops-cli.sh cloud:install-bicep.sh cloud:install-aws-tools.sh cloud:install-google-cloud-cli.sh \
+  dotnet:install-dotnetcore-sdk.sh docker:install-docker.sh \
+  compilers:install-clang.sh compilers:install-gcc-compilers.sh compilers:install-gfortran.sh \
+  compilers:install-cmake.sh compilers:install-ninja.sh \
+  android:install-android-sdk.sh haskell:install-haskell.sh swift:install-swift.sh \
+  java:install-java-tools.sh java:install-kotlin.sh \
+  browsers:install-microsoft-edge.sh browsers:install-firefox.sh browsers:install-google-chrome.sh browsers:install-selenium.sh \
+  languages:install-rust.sh languages:install-php.sh languages:install-nvm.sh languages:install-nodejs.sh \
+  languages:install-python.sh languages:install-pipx-packages.sh \
+  services:install-apache.sh services:install-mysql.sh services:install-nginx.sh services:install-postgresql.sh \
+  devops:install-container-tools.sh devops:install-kubernetes-tools.sh devops:install-bazel.sh devops:install-packer.sh \
+  devops:install-vcpkg.sh devops:install-yq.sh devops:install-homebrew.sh devops:install-awf.sh devops:install-copilot-cli.sh
+do GROUP_OF[${kv#*:}]=${kv%%:*}; done
+wanted() { # wanted SCRIPT: is its group selected?
+  local g=${GROUP_OF[$1]:-}
+  [ -z "$g" ] && return 0
+  case ",$GROUPS_SEL," in *",$g,"*) return 0 ;; esac
+  return 1
+}
+FULL=0
+[ "$GROUPS_SEL" = "$ALL_GROUPS" ] && [ "$DOTNET_VERSIONS" = all ] && FULL=1
+echo "==> groups: $GROUPS_SEL; .NET: $DOTNET_VERSIONS"
 MAIN_BATCH=$(echo "$KNOWN" | tr ' ' '\n' | sed -n '/^install-actions-cache.sh$/,/^install-ninja.sh$/p')
 
 step fetch-runner-images "
@@ -355,6 +426,7 @@ EOF
 up() { # up "VARS" script...
   local vars="DEBIAN_FRONTEND=noninteractive $1" s; shift
   for s in "$@"; do
+    if ! wanted "$s"; then echo "==> $s: skipped (group ${GROUP_OF[$s]} not selected)"; continue; fi
     case "$s" in
       *.ps1) step "$s" "cd /var/tmp/ghr-build && sudo sh -c '$vars pwsh -f $IG/installers/$s'" ;;
       *)     step "$s" "cd /var/tmp/ghr-build && sudo sh -c '$vars $IG/installers/$s'" ;;
@@ -369,17 +441,31 @@ up "$H $VER IMAGEDATA_FILE=$IG/imagedata.json" configure-image-data.sh
 up "$VER IMAGE_OS=ubuntu26 $H" configure-environment.sh
 up "$D $H $I" install-apt-vital.sh
 up "$H $I" install-powershell.sh Install-PowerShellModules.ps1 Install-PowerShellAzModules.ps1
+if [ "$DOTNET_VERSIONS" != all ] && wanted install-dotnetcore-sdk.sh; then
+  # The SDK script and its tests both read the channel list from toolset.json.
+  step dotnet-versions "
+jq --argjson v '$(printf '%s' "$DOTNET_VERSIONS" | sed 's/[^,][^,]*/"&"/g; s/^/[/; s/$/]/')' '.dotnet.versions = \$v' $IG/installers/toolset.json > $IG/installers/toolset.json.new
+mv $IG/installers/toolset.json.new $IG/installers/toolset.json
+jq -c .dotnet.versions $IG/installers/toolset.json
+"
+fi
 # shellcheck disable=SC2086
 up "$H $I $D" $MAIN_BATCH
 up "$H $I" install-docker.sh Install-Toolset.ps1 Configure-Toolset.ps1 install-pipx-packages.sh
 
 # Homebrew refuses to install as root. Like Packer, use an unprivileged build
 # user with passwordless sudo; it is deleted before the template is finished.
+if wanted install-homebrew.sh || [ "$FULL" = 1 ]; then
 step build-user '
 id packer >/dev/null 2>&1 || useradd -m -s /bin/bash packer
 echo "packer ALL=(ALL) NOPASSWD:ALL" > /etc/sudoers.d/packer && chmod 440 /etc/sudoers.d/packer
 '
+fi
+if wanted install-homebrew.sh; then
 step install-homebrew.sh "cd /var/tmp/ghr-build && sudo -u packer -H sh -c '$H $D $I $IG/installers/install-homebrew.sh'"
+else
+  echo "==> install-homebrew.sh: skipped (group devops not selected)"
+fi
 up "$H" configure-snap.sh
 up "" list-dpkg.sh
 reboot_once final-reboot
@@ -401,7 +487,9 @@ exec "$@"
 EOF
 )" 0755
 # Some tests cannot pass in a container (kernel parameters, ext4 rootflags), so
-# failures are reported, not fatal.
+# failures are reported, not fatal. Trimmed images skip this: the report and the
+# full suite expect every tool, and each script already ran its own tests.
+if [ "$FULL" = 1 ]; then
 step report-and-tests "
 cd /var/tmp/ghr-build
 sudo -u packer -H /var/tmp/ghr-build/login-env sh -c '$VER $I pwsh -File $IG/SoftwareReport/Generate-SoftwareReport.ps1 -OutputDirectory $IG' \
@@ -415,6 +503,9 @@ fi
 if ct test -f $IG/software-report.md; then
   pct pull "$VMID" $IG/software-report.md "./ubuntu2604-software-report-$VMID.md"
   echo "==> software report: $(pwd)/ubuntu2604-software-report-$VMID.md"
+fi
+else
+  echo "==> software report and full test suite: skipped (trimmed image; each install script ran its own tests)"
 fi
 
 up "HELPER_SCRIPT_FOLDER=$IG/helpers $I IMAGE_FOLDER=$IG" configure-system.sh

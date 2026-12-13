@@ -43,11 +43,21 @@ runner CT ──GET /jit/<hostname>──▶ :8081 (LAN only)        ──API�
     --storage local-lvm --bridge vmbr1 [--vlan 50] [--github-token-file ~/gh-token]
 ```
 
-By default this rebuilds **GitHub's own `ubuntu-latest` image (Ubuntu 26.04)** in an unprivileged container. It runs GitHub's [actions/runner-images](https://github.com/actions/runner-images) build scripts in the same order and with the same environment as GitHub's Packer template. It pins a tested commit, which you can override with `--images-ref`. The result has the same toolchains, the `/opt/hostedtoolcache` tool cache (so `setup-node`, `setup-python` and others find preinstalled versions) and the same `/etc/environment`. **It takes 2–4 hours and about 70 GB** (default rootfs 100 GB). Use linked clones (LVM-thin, ZFS, Ceph); a full clone would copy all of it for every job.
+By default this builds **GitHub's own `ubuntu-latest` image (Ubuntu 26.04), trimmed to the tools most jobs need**. It runs GitHub's [actions/runner-images](https://github.com/actions/runner-images) build scripts in the same order and with the same environment as GitHub's Packer template, pinned to a tested commit (`--images-ref` to override), skipping the tool groups you don't select:
+
+| `--groups` | Contents |
+|---|---|
+| `toolcache` | Python, PyPy, Node, Go, Ruby, CodeQL in `/opt/hostedtoolcache`, so `setup-*` actions work offline |
+| `cloud` | Azure CLI + DevOps, Az PowerShell, AWS CLI/SAM, Google Cloud CLI, azcopy, Bicep |
+| `dotnet` | .NET SDKs from `--dotnet-versions` (default `10.0`; `all` = GitHub's 8, 9, 10, 11) |
+| `docker` | Docker Engine, Compose, Buildx |
+| `compilers` | clang, gcc, gfortran (several versions each), CMake, Ninja |
+| `android`, `haskell`, `swift`, `java`, `browsers`, `languages`, `services`, `devops` | not installed by default |
+
+The default is `toolcache,cloud,dotnet,docker,compilers`, which takes about an hour and 20–25 GB (default rootfs 50 GB). Git, `gh`, PowerShell and GitHub's common apt packages are always installed. `--groups all --dotnet-versions all` builds GitHub's complete image, which takes 2–4 hours and ~70 GB (rootfs 100 GB), and runs GitHub's software report and full test suite. Use linked clones (LVM-thin, ZFS, Ceph); a full clone would copy the template for every job.
 - `--github-token-file` is optional but recommended. GitHub's scripts make many anonymous GitHub API calls, which are limited to 60 per hour per IP. The token is only sent to `api.github.com` and is removed from the template afterwards. A fine-grained token with no permissions is enough.
 - A build that fails part-way (usually a download) can be continued with `--resume`. On storage with snapshots (LVM-thin, ZFS, Ceph) it first rolls back the step that failed, because most of GitHub's scripts cannot run twice.
-- GitHub's test suite runs at the end. In a container, a few tests are expected to fail: kernel parameters and ext4 mount options belong to the host. Those failures are reported, not fatal.
-- The software report is saved as `ubuntu2604-software-report-<vmid>.md`.
+- Each GitHub install script runs its own tests. For the complete image, GitHub's full test suite also runs at the end. A few of those tests are expected to fail in a container, because kernel parameters and ext4 mount options belong to the host; those failures are reported, not fatal. The software report is then saved as `ubuntu2604-software-report-<vmid>.md`.
 
 Changes needed for LXC (each one fails the build loudly if GitHub changes the line it targets):
 - no grub or kernel rootflags
