@@ -51,3 +51,20 @@ func TestValidation(t *testing.T) {
 		t.Error("inverted vmid range accepted")
 	}
 }
+
+func TestUserMode(t *testing.T) {
+	y := strings.Replace(base, "org: acme", "user: alice, poll_all_repos: true", 1)
+	c, err := load(t, y)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if c.Profiles[0].RunnerGroupID != 0 || !c.GitHub.Polling() {
+		t.Fatalf("user mode: %+v", c.GitHub)
+	}
+	if _, err := load(t, strings.Replace(y, "template: 9000}", "template: 9000, runner_group_id: 2}", 1)); err == nil {
+		t.Error("runner_group_id accepted in user mode")
+	}
+	if _, err := load(t, strings.Replace(base, "org: acme", "org: acme, user: alice", 1)); err == nil {
+		t.Error("org and user together accepted")
+	}
+}

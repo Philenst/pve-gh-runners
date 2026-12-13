@@ -1,7 +1,7 @@
 [Unit]
 Description=Ephemeral GitHub Actions runner (pve-gh-runners)
-Wants=network-online.target
-After=network-online.target
+Wants=network-online.target user@1001.service
+After=network-online.target user@1001.service
 # One job per container: whatever happens, power off afterwards so the
 # orchestrator can destroy the container.
 SuccessAction=poweroff
@@ -12,6 +12,11 @@ Type=exec
 User=runner
 Group=runner
 WorkingDirectory=/opt/actions-runner
+# GitHub's image keeps tool paths and settings (PATH, AGENT_TOOLSDIRECTORY,
+# ImageOS, ...) in /etc/environment; jobs inherit them from the runner.
+EnvironmentFile=-/etc/environment
+# As in a GitHub-hosted job's session (runner is uid 1001, lingering).
+Environment=XDG_RUNTIME_DIR=/run/user/1001 DBUS_SESSION_BUS_ADDRESS=unix:path=/run/user/1001/bus
 ExecStart=/usr/local/sbin/ghr-bootstrap.sh
 Restart=no
 # Backstop in case a job hangs (the orchestrator also enforces max_lifetime).

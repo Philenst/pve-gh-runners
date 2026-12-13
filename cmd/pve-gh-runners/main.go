@@ -57,7 +57,7 @@ func run(cfgPath string, check bool, log *slog.Logger) error {
 		return err
 	}
 	gh, err := github.New(github.Options{
-		APIURL: cfg.GitHub.APIURL, Org: cfg.GitHub.Org, Repo: cfg.GitHub.Repo, Token: cfg.GitHub.Token,
+		APIURL: cfg.GitHub.APIURL, Org: cfg.GitHub.Org, Repo: cfg.GitHub.Repo, User: cfg.GitHub.User, Token: cfg.GitHub.Token,
 		AppID: cfg.GitHub.AppID, InstallationID: cfg.GitHub.InstallationID, PrivateKeyFile: cfg.GitHub.PrivateKeyFile,
 	})
 	if err != nil {
@@ -148,8 +148,15 @@ func preflight(ctx context.Context, cfg *config.Config, pve *proxmox.Client, gh 
 			log.Warn("on Proxmox < 8.3 the interfaces API only works when proxmox.url points at the node running the runner containers", "version", v)
 		}
 	}
-	if _, err := gh.ListRunners(ctx); err != nil {
-		return fmt.Errorf("github: cannot list runners (check token permissions): %w", err)
+	if err := gh.CheckAccess(ctx); err != nil {
+		return fmt.Errorf("github: credentials check failed (check token permissions): %w", err)
+	}
+	if cfg.GitHub.PollAllRepos {
+		repos, err := gh.ListRepos(ctx, cfg.GitHub.AllowPublicRepos)
+		if err != nil {
+			return fmt.Errorf("github: cannot list repositories to poll: %w", err)
+		}
+		log.Info("polling all repositories", "count", len(repos))
 	}
 	log.Info("preflight OK", "profiles", len(cfg.Profiles), "guests_visible", len(guests))
 	return nil

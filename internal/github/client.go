@@ -25,15 +25,44 @@ import (
 
 type Client struct {
 	api   string
-	scope string // "orgs/<org>" or "repos/<owner>/<repo>"
+	org   string
+	repo  string
+	user  string
+	isApp bool
 	hc    *http.Client
 	auth  tokenSource
+}
+
+// Scope is where a runner is registered: "orgs/<org>" or "repos/<owner>/<name>".
+type Scope string
+
+// RepoScope builds a repository scope. GitHub owner and repo names are
+// case-insensitive, so scopes are lowercased to compare equal however a name
+// was typed (config) or reported (webhooks).
+func RepoScope(fullName string) Scope {
+	owner, name, _ := strings.Cut(strings.ToLower(fullName), "/")
+	return Scope("repos/" + url.PathEscape(owner) + "/" + url.PathEscape(name))
+}
+
+// ScopeFor returns where a runner for a job in repo ("owner/name") is
+// registered. Org and repo modes always use their fixed scope; user mode has
+// no account-level runners, so the job's own repository is used.
+func (c *Client) ScopeFor(repo string) Scope {
+	switch {
+	case c.org != "":
+		return Scope("orgs/" + url.PathEscape(strings.ToLower(c.org)))
+	case c.repo != "":
+		return RepoScope(c.repo)
+	default:
+		return RepoScope(repo)
+	}
 }
 
 type Options struct {
 	APIURL string
 	Org    string
 	Repo   string
+	User   string
 
 	Token string
 
@@ -51,13 +80,8 @@ type staticToken string
 func (s staticToken) Token(context.Context) (string, error) { return string(s), nil }
 
 func New(o Options) (*Client, error) {
-	c := &Client{api: strings.TrimRight(o.APIURL, "/"), hc: &http.Client{Timeout: 30 * time.Second}}
-	if o.Org != "" {
-		c.scope = "orgs/" + url.PathEscape(o.Org)
-	} else {
-		owner, name, _ := strings.Cut(o.Repo, "/")
-		c.scope = "repos/" + url.PathEscape(owner) + "/" + url.PathEscape(name)
-	}
+	c := &Client{api: strings.TrimRight(o.APIURL, "/"), hc: &http.Client{Timeout: 30 * time.Second},
+		org: o.Org, repo: o.Repo, user: o.User, isApp: o.Token == ""}
 	if o.Token != "" {
 		c.auth = staticToken(o.Token)
 		return c, nil
@@ -235,45 +259,48 @@ type JITConfig struct {
 }
 
 // GenerateJITConfig registers a just-in-time runner and returns its config.
-func (c *Client) GenerateJITConfig(ctx context.Context, name string, labels []string, groupID int64) (*JITConfig, error) {
-	in := map[string]any{"name": name, "labels": labels, "work_folder": "_work"}
+func (c *Client) GenerateJITConfig(ctx context.Context, scope Scope, name string, labels []string, groupID int64, workFolder string) (*JITConfig, error) {
+	if workFolder == "" {
+		workFolder = "_work"
+	}
+	in := map[string]any{"name": name, "labels": labels, "work_folder": workFolder}
 	// runner_group_id is required by the API; repo-level runners use the default group 1.
 	if groupID == 0 {
 		groupID = 1
 	}
 	in["runner_group_id"] = groupID
 	var out JITConfig
-	if err := c.do(ctx, http.MethodPost, "/"+c.scope+"/actions/runners/generate-jitconfig", in, &out); err != nil {
+	if err := c.do(ctx, http.MethodPost, "/"+string(scope)+"/actions/runners/generate-jitconfig", in, &out); err != nil {
 		return nil, err
 	}
 	return &out, nil
 }
 
-func (c *Client) GetRunner(ctx context.Context, id int64) (*Runner, error) {
+func (c *Client) GetRunner(ctx context.Context, scope Scope, id int64) (*Runner, error) {
 	var r Runner
-	if err := c.do(ctx, http.MethodGet, fmt.Sprintf("/%s/actions/runners/%d", c.scope, id), nil, &r); err != nil {
+	if err := c.do(ctx, http.MethodGet, fmt.Sprintf("/%s/actions/runners/%d", scope, id), nil, &r); err != nil {
 		return nil, err
 	}
 	return &r, nil
 }
 
 // DeleteRunner removes a runner registration. A 404 is not an error.
-func (c *Client) DeleteRunner(ctx context.Context, id int64) error {
-	err := c.do(ctx, http.MethodDelete, fmt.Sprintf("/%s/actions/runners/%d", c.scope, id), nil, nil)
+func (c *Client) DeleteRunner(ctx context.Context, scope Scope, id int64) error {
+	err := c.do(ctx, http.MethodDelete, fmt.Sprintf("/%s/actions/runners/%d", scope, id), nil, nil)
 	if IsStatus(err, http.StatusNotFound) {
 		return nil
 	}
 	return err
 }
 
-func (c *Client) ListRunners(ctx context.Context) ([]Runner, error) {
+func (c *Client) ListRunners(ctx context.Context, scope Scope) ([]Runner, error) {
 	var all []Runner
 	for page := 1; page <= 50; page++ {
 		var out struct {
 			TotalCount int      `json:"total_count"`
 			Runners    []Runner `json:"runners"`
 		}
-		p := fmt.Sprintf("/%s/actions/runners?per_page=100&page=%d", c.scope, page)
+		p := fmt.Sprintf("/%s/actions/runners?per_page=100&page=%d", scope, page)
 		if err := c.do(ctx, http.MethodGet, p, nil, &out); err != nil {
 			return nil, err
 		}
@@ -283,6 +310,78 @@ func (c *Client) ListRunners(ctx context.Context) ([]Runner, error) {
 		}
 	}
 	return all, nil
+}
+
+// RepoPrivate reports whether repo ("owner/name") is private (or internal).
+func (c *Client) RepoPrivate(ctx context.Context, repo string) (bool, error) {
+	var r struct {
+		Private    bool   `json:"private"`
+		Visibility string `json:"visibility"`
+	}
+	if err := c.do(ctx, http.MethodGet, "/"+string(RepoScope(repo)), nil, &r); err != nil {
+		return false, err
+	}
+	return r.Private || r.Visibility == "internal", nil
+}
+
+// CheckAccess verifies the credentials work for the configured mode.
+func (c *Client) CheckAccess(ctx context.Context) error {
+	if c.user == "" {
+		_, err := c.ListRunners(ctx, c.ScopeFor(""))
+		return err
+	}
+	if c.isApp {
+		return c.do(ctx, http.MethodGet, "/installation/repositories?per_page=1", nil, nil)
+	}
+	return c.do(ctx, http.MethodGet, "/user", nil, nil)
+}
+
+// ListRepos returns "owner/name" for every non-archived repository the
+// credentials can see that belongs to the configured user or org: for a GitHub
+// App, the repos it is installed on; for a token, the account's own repos.
+func (c *Client) ListRepos(ctx context.Context, includePublic bool) ([]string, error) {
+	owner := c.user
+	if owner == "" {
+		owner = c.org
+	}
+	type repo struct {
+		FullName string `json:"full_name"`
+		Archived bool   `json:"archived"`
+		Private  bool   `json:"private"`
+		Owner    struct {
+			Login string `json:"login"`
+		} `json:"owner"`
+	}
+	var out []string
+	for page := 1; page <= 100; page++ {
+		var list []repo
+		if c.isApp {
+			var r struct {
+				Repositories []repo `json:"repositories"`
+			}
+			if err := c.do(ctx, http.MethodGet, fmt.Sprintf("/installation/repositories?per_page=100&page=%d", page), nil, &r); err != nil {
+				return nil, err
+			}
+			list = r.Repositories
+		} else {
+			p := fmt.Sprintf("/user/repos?affiliation=owner&per_page=100&page=%d", page)
+			if c.user == "" {
+				p = fmt.Sprintf("/orgs/%s/repos?per_page=100&page=%d", url.PathEscape(c.org), page)
+			}
+			if err := c.do(ctx, http.MethodGet, p, nil, &list); err != nil {
+				return nil, err
+			}
+		}
+		for _, r := range list {
+			if !r.Archived && (r.Private || includePublic) && strings.EqualFold(r.Owner.Login, owner) {
+				out = append(out, r.FullName)
+			}
+		}
+		if len(list) < 100 {
+			break
+		}
+	}
+	return out, nil
 }
 
 // ---- Jobs (polling) ----

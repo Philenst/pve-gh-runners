@@ -51,20 +51,21 @@ const (
 )
 
 type Instance struct {
-	VMID       int       `json:"vmid"`
-	Node       string    `json:"node"`
-	Profile    string    `json:"profile"`
-	Hostname   string    `json:"-"` // contains the one-time fetch token: never expose
-	RunnerName string    `json:"runner_name"`
-	RunnerID   int64     `json:"runner_id"`
-	JobID      int64     `json:"job_id,omitempty"` // job it was created for (it may run another)
-	JobRepo    string    `json:"job_repo,omitempty"`
-	State      State     `json:"state"`
-	Created    time.Time `json:"created"`
-	Started    time.Time `json:"started,omitempty"`
-	Fetched    time.Time `json:"fetched,omitempty"`
-	Busy       bool      `json:"busy"`
-	Adopted    bool      `json:"adopted,omitempty"`
+	VMID       int          `json:"vmid"`
+	Node       string       `json:"node"`
+	Profile    string       `json:"profile"`
+	Hostname   string       `json:"-"` // contains the one-time fetch token: never expose
+	RunnerName string       `json:"runner_name"`
+	RunnerID   int64        `json:"runner_id"`
+	JobID      int64        `json:"job_id,omitempty"` // job it was created for (it may run another)
+	JobRepo    string       `json:"job_repo,omitempty"`
+	Scope      github.Scope `json:"scope,omitempty"` // where the runner is registered
+	State      State        `json:"state"`
+	Created    time.Time    `json:"created"`
+	Started    time.Time    `json:"started,omitempty"`
+	Fetched    time.Time    `json:"fetched,omitempty"`
+	Busy       bool         `json:"busy"`
+	Adopted    bool         `json:"adopted,omitempty"`
 
 	jit        string
 	fetchIP    string // address that claimed the JIT config (re-fetch grace)
@@ -93,15 +94,16 @@ type Orchestrator struct {
 	hostRe   *regexp.Regexp // matches hostnames we create
 
 	mu         sync.Mutex
-	instances  map[int]*Instance     // by VMID
-	byHost     map[string]*Instance  // hostname -> instance, only while its JIT config is unclaimed
-	backlog    map[int64]*backlogJob // jobs waiting for a runner
-	spawned    map[int64]*backlogJob // jobs a runner was created for, not yet seen started
-	done       map[int64]time.Time   // jobs seen started/completed
-	pending    map[*Instance]bool    // scheduled, VMID not yet allocated
-	blocked    map[int]time.Time     // VMIDs that collided with someone else's guest
-	registered map[int64]time.Time   // GitHub runner IDs we registered and have not seen removed
-	cloneMu    map[int]*sync.Mutex   // per template VMID
+	instances  map[int]*Instance      // by VMID
+	byHost     map[string]*Instance   // hostname -> instance, only while its JIT config is unclaimed
+	backlog    map[int64]*backlogJob  // jobs waiting for a runner
+	spawned    map[int64]*backlogJob  // jobs a runner was created for, not yet seen started
+	done       map[int64]time.Time    // jobs seen started/completed
+	pending    map[*Instance]bool     // scheduled, VMID not yet allocated
+	blocked    map[int]time.Time      // VMIDs that collided with someone else's guest
+	registered map[int64]registration // GitHub runners we registered and have not seen removed
+	visibility map[string]visibility  // poll_repos visibility cache
+	cloneMu    map[int]*sync.Mutex    // per template VMID
 	allocMu    sync.Mutex
 	saveMu     sync.Mutex
 	lastSaved  []byte
@@ -124,7 +126,8 @@ func New(cfg *config.Config, pve *proxmox.Client, gh *github.Client, log *slog.L
 		done:         map[int64]time.Time{},
 		pending:      map[*Instance]bool{},
 		blocked:      map[int]time.Time{},
-		registered:   map[int64]time.Time{},
+		registered:   map[int64]registration{},
+		visibility:   map[string]visibility{},
 		cloneMu:      map[int]*sync.Mutex{},
 		startGrace:   defaultStartGrace,
 		refetchGrace: defaultRefetchGrace,
@@ -166,7 +169,7 @@ func (o *Orchestrator) Run(ctx context.Context) {
 	go o.schedulerLoop(ctx)
 	go o.reconcileLoop(ctx)
 	go o.saveLoop(ctx)
-	if len(o.cfg.GitHub.PollRepos) > 0 {
+	if o.cfg.GitHub.Polling() {
 		o.wg.Add(1)
 		go o.pollLoop(ctx)
 	}
@@ -217,6 +220,11 @@ func (o *Orchestrator) JobQueued(j github.Job, repo string) {
 	o.backlog[j.ID] = &backlogJob{ID: j.ID, Repo: repo, Profile: p.Name, Added: time.Now()}
 	o.log.Info("job queued", "job", j.ID, "repo", repo, "profile", p.Name, "labels", j.Labels)
 	poke(o.kick)
+}
+
+type registration struct {
+	Since time.Time    `json:"since"`
+	Scope github.Scope `json:"scope"`
 }
 
 func (o *Orchestrator) hasRunnerForLocked(job int64) bool {
@@ -270,13 +278,14 @@ func (o *Orchestrator) JobStarted(j github.Job) {
 	// If another of our runners was made for j and has not started anything,
 	// the two simply swapped: that runner now serves x.
 	for _, other := range o.instances {
-		if other != in && other.JobID == j.ID && !other.Busy && other.State != StateDraining {
+		// (A runner registered on one repo can only take that repo's jobs.)
+		if other != in && other.JobID == j.ID && other.Scope == in.Scope && !other.Busy && other.State != StateDraining {
 			other.JobID = x
 			return
 		}
 	}
 	for other := range o.pending {
-		if other.JobID == j.ID {
+		if other.JobID == j.ID && other.Scope == in.Scope {
 			other.JobID = x
 			return
 		}
@@ -387,7 +396,7 @@ func (o *Orchestrator) schedule(ctx context.Context) {
 		delete(o.backlog, b.ID)
 		b.SpawnedAt = now
 		o.spawned[b.ID] = b
-		in := &Instance{Profile: p.Name, JobID: b.ID, JobRepo: b.Repo, State: StateProvisioning, Created: now, jobAttempt: b.Attempts}
+		in := &Instance{Profile: p.Name, JobID: b.ID, JobRepo: b.Repo, Scope: o.gh.ScopeFor(b.Repo), State: StateProvisioning, Created: now, jobAttempt: b.Attempts}
 		o.pending[in] = true
 		total++
 		per[p.Name]++
@@ -420,7 +429,7 @@ func (o *Orchestrator) requeueLocked(in *Instance, why string, failure bool) {
 	}
 	delete(o.spawned, id)
 	delay := 20 * time.Second
-	if len(o.cfg.GitHub.PollRepos) > 0 && o.cfg.GitHub.PollInterval+15*time.Second > delay {
+	if o.cfg.GitHub.Polling() && o.cfg.GitHub.PollInterval+15*time.Second > delay {
 		delay = o.cfg.GitHub.PollInterval + 15*time.Second
 	}
 	if failure {
@@ -524,6 +533,7 @@ func (o *Orchestrator) description(in *Instance) string {
 		"runner_id=" + strconv.FormatInt(in.RunnerID, 10),
 		"job_id=" + strconv.FormatInt(in.JobID, 10),
 		"job_repo=" + in.JobRepo,
+		"runner_scope=" + string(in.Scope),
 		"created=" + in.Created.UTC().Format(time.RFC3339),
 	}, "\n")
 }
@@ -591,14 +601,14 @@ func (o *Orchestrator) doProvision(ctx context.Context, p *config.Profile, in *I
 	log.Info("cloned template", "template", p.Template, "node", in.Node)
 
 	// 2. Register the JIT runner.
-	jit, err := o.gh.GenerateJITConfig(ctx, in.RunnerName, p.Labels, p.RunnerGroupID)
+	jit, err := o.gh.GenerateJITConfig(ctx, in.Scope, in.RunnerName, p.Labels, p.RunnerGroupID, p.WorkFolder)
 	if err != nil {
 		return fmt.Errorf("generate JIT config: %w", err)
 	}
 	o.mu.Lock()
 	in.RunnerID = jit.Runner.ID
 	in.jit = jit.EncodedJITConfig
-	o.registered[jit.Runner.ID] = time.Now()
+	o.registered[jit.Runner.ID] = registration{Since: time.Now(), Scope: in.Scope}
 	o.mu.Unlock()
 
 	// 3. Configure.
@@ -783,14 +793,14 @@ func (o *Orchestrator) destroy(ctx context.Context, in *Instance, reason string)
 	in.prevState, in.State = in.State, StateDraining
 	in.jit = ""
 	delete(o.byHost, in.Hostname)
-	vmid, node, runnerID, cloned, host := in.VMID, in.Node, in.RunnerID, in.cloned, in.Hostname
+	vmid, node, runnerID, cloned, host, scope := in.VMID, in.Node, in.RunnerID, in.cloned, in.Hostname, in.Scope
 	o.mu.Unlock()
 
 	log := o.log.With("vmid", vmid, "runner", in.RunnerName, "reason", reason)
 	log.Info("destroying runner")
 
 	if runnerID != 0 {
-		if err := o.gh.DeleteRunner(ctx, runnerID); err != nil {
+		if err := o.gh.DeleteRunner(ctx, scope, runnerID); err != nil {
 			// Busy runners cannot be deleted; once the container is gone the runner
 			// goes offline and the orphan sweep removes it.
 			log.Warn("could not delete GitHub runner (the orphan sweep will retry)", "err", err)

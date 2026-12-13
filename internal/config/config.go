@@ -67,9 +67,12 @@ type ProxmoxConfig struct {
 
 type GitHubConfig struct {
 	APIURL string `yaml:"api_url"` // default https://api.github.com
-	// Exactly one of Org / Repo.
+	// Exactly one of Org / Repo / User.
 	Org  string `yaml:"org"`
 	Repo string `yaml:"repo"` // owner/name
+	// User: every repository of a personal account. GitHub has no account-level
+	// runners, so each runner is registered on the repository of its job.
+	User string `yaml:"user"`
 
 	// Auth: either a token (classic/fine-grained PAT) or a GitHub App.
 	Token     string `yaml:"token"`
@@ -84,9 +87,18 @@ type GitHubConfig struct {
 
 	// Optional: poll these repos ("owner/name") for queued jobs, for setups where
 	// webhooks cannot reach the daemon. Also acts as a safety net for lost webhooks.
-	PollRepos    []string      `yaml:"poll_repos"`
-	PollInterval time.Duration `yaml:"poll_interval"`
+	PollRepos []string `yaml:"poll_repos"`
+	// PollAllRepos polls every repository of the org/user (for a GitHub App:
+	// every repository it is installed on). Costs ~2 API calls per repo per poll.
+	PollAllRepos bool `yaml:"poll_all_repos"`
+	// AllowPublicRepos lets jobs from public repositories use these runners
+	// (anyone can open a pull request there). Off by default.
+	AllowPublicRepos bool          `yaml:"allow_public_repos"`
+	PollInterval     time.Duration `yaml:"poll_interval"`
 }
+
+// Polling reports whether any polling is configured.
+func (g *GitHubConfig) Polling() bool { return len(g.PollRepos) > 0 || g.PollAllRepos }
 
 type Profile struct {
 	Name string `yaml:"name"`
@@ -109,6 +121,10 @@ type Profile struct {
 	Net0     string `yaml:"net0"`      // optional override of net0
 
 	MaxRunners int `yaml:"max_runners"`
+
+	// WorkFolder is where jobs check out code. Default /home/runner/work, the
+	// same as GitHub-hosted runners (GITHUB_WORKSPACE=/home/runner/work/<repo>/<repo>).
+	WorkFolder string `yaml:"work_folder"`
 }
 
 var (
@@ -231,8 +247,17 @@ func (c *Config) finish() error {
 	}
 
 	g := &c.GitHub
-	if (g.Org == "") == (g.Repo == "") {
-		bad("set exactly one of github.org or github.repo")
+	n := 0
+	for _, v := range []string{g.Org, g.Repo, g.User} {
+		if v != "" {
+			n++
+		}
+	}
+	if n != 1 {
+		bad("set exactly one of github.org, github.repo or github.user")
+	}
+	if g.PollAllRepos && g.Repo != "" {
+		bad("github.poll_all_repos is for org or user mode; with repo mode use poll_repos")
 	}
 	if g.Repo != "" && !repoRe.MatchString(g.Repo) {
 		bad("github.repo must be owner/name")
@@ -247,8 +272,8 @@ func (c *Config) finish() error {
 	if !appAuth && g.Token == "" {
 		bad("github: token or app credentials are required")
 	}
-	if g.WebhookSecret == "" && len(g.PollRepos) == 0 {
-		bad("github: configure webhook_secret and/or poll_repos, otherwise no jobs will be seen")
+	if g.WebhookSecret == "" && !g.Polling() {
+		bad("github: configure webhook_secret and/or poll_repos / poll_all_repos, otherwise no jobs will be seen")
 	}
 	for _, r := range g.PollRepos {
 		if !repoRe.MatchString(r) {
@@ -293,7 +318,10 @@ func (c *Config) finish() error {
 		if p.MaxRunners == 0 {
 			p.MaxRunners = c.MaxRunners
 		}
-		if g.Repo != "" && p.RunnerGroupID != 0 {
+		if p.WorkFolder == "" {
+			p.WorkFolder = "/home/runner/work"
+		}
+		if g.Org == "" && p.RunnerGroupID != 0 {
 			bad("profile %q: runner_group_id is only valid with github.org", p.Name)
 		}
 		if g.Org != "" && p.RunnerGroupID == 0 {

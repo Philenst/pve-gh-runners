@@ -31,7 +31,7 @@ runner CT ──GET /jit/<hostname>──▶ :8081 (LAN only)        ──API�
 
 - Proxmox VE 8.x or 9.x. PVE ≥ 8.1 is needed for `verify_source_ip`, which uses the container `interfaces` endpoint.
 - Template storage that supports linked clones: **LVM-thin, ZFS, Ceph RBD or BTRFS**. On `dir`/NFS storage, set `full_clone: true`, which is much slower.
-- A GitHub org (recommended) or a single repo, plus a GitHub App or a fine-grained token.
+- A GitHub org, a single repo, or **all repos of your personal account**, plus a GitHub App or a fine-grained token.
 - Runner containers must reach the daemon's `runner_listen` port and the internet.
 
 ## Setup
@@ -40,23 +40,51 @@ runner CT ──GET /jit/<hostname>──▶ :8081 (LAN only)        ──API�
 
 ```sh
 ./template/build-template.sh --vmid 9000 --orchestrator-url http://<daemon-ip>:8081 \
-    --storage local-lvm --bridge vmbr1 [--vlan 50] [--docker]
+    --storage local-lvm --bridge vmbr1 [--vlan 50] [--github-token-file ~/gh-token]
 ```
 
-The script creates an unprivileged Debian 13 container and installs the latest `actions/runner` plus its dependencies. It also adds a `runner` user with passwordless sudo, matching GitHub-hosted runners, and `ghr-bootstrap.service`. Then it cleans the container up and converts it to a template.
+By default this rebuilds **GitHub's own `ubuntu-latest` image (Ubuntu 26.04)** in an unprivileged container. It runs GitHub's [actions/runner-images](https://github.com/actions/runner-images) build scripts in the same order and with the same environment as GitHub's Packer template. It pins a tested commit, which you can override with `--images-ref`. The result has the same toolchains, the `/opt/hostedtoolcache` tool cache (so `setup-node`, `setup-python` and others find preinstalled versions) and the same `/etc/environment`. **It takes 2–4 hours and about 70 GB** (default rootfs 100 GB). Use linked clones (LVM-thin, ZFS, Ceph); a full clone would copy all of it for every job.
+- `--github-token-file` is optional but recommended. GitHub's scripts make many anonymous GitHub API calls, which are limited to 60 per hour per IP. The token is only sent to `api.github.com` and is removed from the template afterwards. A fine-grained token with no permissions is enough.
+- A build that fails part-way (usually a download) can be continued with `--resume`. On storage with snapshots (LVM-thin, ZFS, Ceph) it first rolls back the step that failed, because most of GitHub's scripts cannot run twice.
+- GitHub's test suite runs at the end. In a container, a few tests are expected to fail: kernel parameters and ext4 mount options belong to the host. Those failures are reported, not fatal.
+- The software report is saved as `ubuntu2604-software-report-<vmid>.md`.
 
-It also:
+Changes needed for LXC (each one fails the build loudly if GitHub changes the line it targets):
+- no grub or kernel rootflags
+- no snapd
+- AppArmor profile loading is allowed to fail
+- Homebrew is installed by a temporary unprivileged build user, as on GitHub
+
+Kernel settings are not namespaced, so set GitHub's values on the PVE host, e.g. in `/etc/sysctl.d/90-gh-runners.conf`, then run `sysctl --system`. The build warns about any that differ:
+
+```
+fs.inotify.max_user_watches = 655360
+fs.inotify.max_user_instances = 1280
+vm.max_map_count = 262144
+vm.mmap_rnd_bits = 28
+fs.aio-max-nr = 1048576
+```
+
+`--minimal` builds a small Ubuntu 26.04 template in a few minutes instead. It includes the runner, git, build-essential, Python, `gh`, and Docker (`--no-docker` to skip). It sets the same `ImageOS`/tool cache variables, so `setup-*` actions download what they need.
+
+Both variants match GitHub-hosted runners in the ways workflows notice:
+- jobs run as `runner`, uid/gid 1001, with passwordless sudo, in the `docker`, `adm`, `users` and `systemd-journal` groups
+- checkouts go to `/home/runner/work/<repo>/<repo>` (profile option `work_folder`)
+- the runner service loads `/etc/environment`
+
+Docker is always installed in the full image, and by default in `--minimal`. It comes from Docker's official apt repo with Compose v2 and Buildx, and the container gets `features: nesting=1,keyctl=1`. Clones inherit these features, so the API token never needs to change them, and only `root@pam` can. Docker-in-LXC needs PVE ≥ 9.1, or extra AppArmor tweaks on older versions.
+
+The script also:
 - tags the template with `gh-runner` (`--tag`), so clones carry the daemon's tag from the moment they exist
 - enables the PVE firewall on the NIC with inbound DROP and MAC filtering (`--no-firewall` to skip). This only takes effect once the datacenter firewall is enabled.
-- stops the DHCP client from broadcasting the hostname, which contains the one-time fetch token
+- stops DHCP from sending the hostname, which contains the one-time fetch token
+- installs `ghr-bootstrap.service`, cleans up and converts the container to a template
 
 When `ghr-bootstrap.service` starts inside a clone, it:
 - reads its hostname
 - fetches `/jit/<hostname>` from the daemon
 - runs `./run.sh` with the config passed through `ACTIONS_RUNNER_INPUT_JITCONFIG`, not argv
 - powers off via `SuccessAction=poweroff`/`FailureAction=poweroff`
-
-`--docker` installs Docker Engine and sets `features: nesting=1,keyctl=1`. Clones inherit these features, so the API token never needs to change them, and only `root@pam` can. Docker-in-LXC needs PVE ≥ 9.1, or extra AppArmor tweaks on older versions.
 
 **Rebuild the template at least monthly.** GitHub stops sending jobs to runners that are more than 30 days behind the latest release. Outdated runners also self-update on every job, which is slow. Build the new template under a new VMID, point the profile at it and restart the daemon. Delete the old template once none of its linked clones are left.
 
@@ -77,9 +105,34 @@ Set `pool: ghrunners` in every profile. The token cannot touch any guest outside
 
 | scope | GitHub App / fine-grained token permission |
 |---|---|
-| `org:` (recommended) | Organization → **Self-hosted runners: read & write** |
+| `org:` | Organization → **Self-hosted runners: read & write** |
 | `repo:` | Repository → **Administration: read & write** |
-| `poll_repos` | Repository → **Actions: read** |
+| `user:` | Repository → **Administration: read & write**, **Actions: read**; App installed (or token granted) on **All repositories** |
+| `poll_repos` / `poll_all_repos` | Repository → **Actions: read** |
+
+#### Personal accounts (`user:`)
+
+GitHub has no account-level runners, so in `user:` mode each one-job runner is registered **on the repository its job came from**. Every runner serves a single job, so in practice this behaves like a pool shared by all your repos. To set it up:
+1. Create a GitHub App on your account (Settings → Developer settings → GitHub Apps):
+   - permissions: Repository → Administration (read & write) and Actions (read)
+   - subscribe to the **Workflow job** event
+   - webhook URL `https://<public-host>/webhook`, with a secret
+2. Install the App on your account with **All repositories**. Repos you create later are then covered automatically.
+3. Configure the daemon:
+
+   ```yaml
+   github:
+     user: your-login
+     app_id: "..."            # or the App's client ID
+     installation_id: ...     # from the installation's settings URL
+     private_key_file: /etc/pve-gh-runners/github-app.pem
+     webhook_secret_file: /etc/pve-gh-runners/webhook-secret
+     poll_all_repos: true     # optional safety net for lost webhooks
+   ```
+
+A fine-grained token with "All repositories" also works, but personal accounts have no account-wide webhook, so it needs `poll_all_repos: true` or a webhook on every repo.
+
+Jobs from **public** repositories are ignored unless you set `allow_public_repos: true`, because anyone can open a pull request on a public repo. This applies in every mode.
 
 Webhook: in org or repo settings → Webhooks:
 - Payload URL: `https://<public-host>/webhook`
@@ -122,7 +175,7 @@ A job goes to the first profile whose `labels` contain **every** label in its `r
 
 ## Security notes
 
-- **Self-hosted runners execute arbitrary code from workflows.** Don't use them for public repositories: anyone can open a PR. Containers are fresh for every job, but jobs still run on your network.
+- **Self-hosted runners execute arbitrary code from workflows.** Don't use them for public repositories: anyone can open a PR. Jobs from public repos are ignored unless `allow_public_repos: true`. Containers are fresh for every job, but jobs still run on your network.
 - Put runner containers on a **dedicated bridge or VLAN**, and firewall it so that it reaches only the internet and the daemon's `runner_listen` port. In particular, block the PVE API (8006), the rest of your LAN, and the webhook port. Enable the datacenter firewall so the template's per-container rules apply.
 - Jobs get root inside their container through passwordless sudo, as on GitHub-hosted runners. That includes raw sockets on the runner network. Containers that boot at the same time share that network, so isolation between them depends on the measures above. If you need more, put each runner on a static IP with `ipfilter`, or run untrusted work in VMs.
 - The JIT config is a one-time credential:

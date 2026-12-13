@@ -162,14 +162,21 @@ type fakeGH struct {
 	mu      sync.Mutex
 	runners map[int64]*github.Runner
 	nextID  int64
+	public  map[string]bool // repos reported as public by GET /repos/{o}/{r}
 	labels  [][]string
+	paths   []string // "METHOD path" of every runner-related request
 }
 
 func (f *fakeGH) ServeHTTP(w http.ResponseWriter, r *http.Request) {
 	f.mu.Lock()
 	defer f.mu.Unlock()
 	p := r.URL.Path
+	if strings.Contains(p, "/actions/") {
+		f.paths = append(f.paths, r.Method+" "+p)
+	}
 	switch {
+	case r.Method == "GET" && strings.Count(p, "/") == 3 && strings.HasPrefix(p, "/repos/"):
+		json.NewEncoder(w).Encode(map[string]any{"private": !f.public[strings.TrimPrefix(p, "/repos/")]})
 	case r.Method == "POST" && strings.HasSuffix(p, "/actions/runners/generate-jitconfig"):
 		var in struct {
 			Name   string   `json:"name"`
@@ -262,7 +269,7 @@ profiles:
 		mutate(cfg)
 	}
 	pc, _ := proxmox.New(proxmox.Options{URL: ps.URL, TokenID: "u@pve!t", TokenSecret: "s"})
-	gc, _ := github.New(github.Options{APIURL: gs.URL, Org: "acme", Token: "x"})
+	gc, _ := github.New(github.Options{APIURL: gs.URL, Org: cfg.GitHub.Org, Repo: cfg.GitHub.Repo, User: cfg.GitHub.User, Token: "x"})
 	log := slog.New(slog.NewTextHandler(io.Discard, nil))
 	if testing.Verbose() {
 		log = slog.New(slog.NewTextHandler(os.Stderr, &slog.HandlerOptions{Level: slog.LevelDebug}))
@@ -481,7 +488,7 @@ func TestAdoptAfterRestartAndOrphanSweep(t *testing.T) {
 	h.gh.runners[102] = &github.Runner{ID: 102, Name: "ghr-556-abcdef", Status: "offline"} // looks like ours, isn't
 	h.gh.mu.Unlock()
 	h.o.mu.Lock()
-	h.o.registered[100] = time.Now().Add(-time.Hour)
+	h.o.registered[100] = registration{Since: time.Now().Add(-time.Hour), Scope: "orgs/acme"}
 	h.o.mu.Unlock()
 	h.o.saveState() // no-op without a state file; registered IDs carried over below
 
@@ -489,7 +496,7 @@ func TestAdoptAfterRestartAndOrphanSweep(t *testing.T) {
 	pc, _ := proxmox.New(proxmox.Options{URL: h.o.cfg.Proxmox.URL, TokenID: "u@pve!t", TokenSecret: "s"})
 	o2 := New(h.cfg, pc, h.o.gh, h.o.log)
 	o2.startGrace = 0
-	o2.registered[100] = time.Now().Add(-time.Hour)
+	o2.registered[100] = registration{Since: time.Now().Add(-time.Hour), Scope: "orgs/acme"}
 	o2.reconcileOnce(ctx)
 	st := o2.Status()
 	if len(st.Instances) != 1 || !st.Instances[0].Adopted || st.Instances[0].RunnerID != old.RunnerID || st.Instances[0].Profile != "default" {
@@ -528,7 +535,7 @@ func TestWebhook(t *testing.T) {
 	h := newHarness(t, nil)
 	srv := httptest.NewServer(h.o.WebhookHandler())
 	defer srv.Close()
-	body := `{"action":"queued","workflow_job":{"id":42,"labels":["self-hosted","linux"]},"repository":{"full_name":"acme/app","owner":{"login":"ACME"}}}`
+	body := `{"action":"queued","workflow_job":{"id":42,"labels":["self-hosted","linux"]},"repository":{"full_name":"acme/app","private":true,"owner":{"login":"ACME"}}}`
 	send := func(sig string) int {
 		req, _ := http.NewRequest("POST", srv.URL+"/webhook", strings.NewReader(body))
 		req.Header.Set("X-GitHub-Event", "workflow_job")
@@ -765,5 +772,131 @@ func TestQueuedAgainAfterRunnerLost(t *testing.T) {
 	h.o.JobQueued(github.Job{ID: 4, Labels: []string{"linux"}}, "acme/app") // poll says still queued
 	if bl := h.o.Status().Backlog; len(bl) != 1 || bl[0].ID != 4 {
 		t.Fatalf("job not queued again: %+v", bl)
+	}
+}
+
+func userMode(c *config.Config) {
+	c.GitHub.Org, c.GitHub.User = "", "alice"
+	c.Profiles[0].RunnerGroupID = 0
+}
+
+func (f *fakeGH) sawPath(want string) bool {
+	f.mu.Lock()
+	defer f.mu.Unlock()
+	for _, p := range f.paths {
+		if p == want {
+			return true
+		}
+	}
+	return false
+}
+
+func TestUserModeRegistersOnEachJobsRepo(t *testing.T) {
+	h := newHarness(t, userMode)
+	ctx := context.Background()
+	h.o.JobQueued(github.Job{ID: 1, Labels: []string{"linux"}}, "alice/api")
+	h.o.JobQueued(github.Job{ID: 2, Labels: []string{"linux"}}, "alice/web")
+	h.o.schedule(ctx)
+	eventually(t, "2 booting", func() bool {
+		in := h.instances()
+		return len(in) == 2 && in[0].State == StateBooting && in[1].State == StateBooting
+	})
+	if !h.gh.sawPath("POST /repos/alice/api/actions/runners/generate-jitconfig") ||
+		!h.gh.sawPath("POST /repos/alice/web/actions/runners/generate-jitconfig") {
+		t.Fatalf("runners not registered per repo: %v", h.gh.paths)
+	}
+	// Teardown deregisters on the right repo.
+	var api Instance
+	for _, in := range h.instances() {
+		if in.JobRepo == "alice/api" {
+			api = in
+		}
+	}
+	h.pve.setStatus(api.VMID, "stopped")
+	h.o.reconcileOnce(ctx)
+	want := fmt.Sprintf("DELETE /repos/alice/api/actions/runners/%d", api.RunnerID)
+	if !h.gh.sawPath(want) {
+		t.Fatalf("expected %q in %v", want, h.gh.paths)
+	}
+}
+
+func TestUserModeNoSwapAcrossRepos(t *testing.T) {
+	h2 := newHarness(t, userMode)
+	ctx := context.Background()
+	h2.o.JobQueued(github.Job{ID: 1, Labels: []string{"linux"}}, "alice/api")
+	h2.o.JobQueued(github.Job{ID: 2, Labels: []string{"linux"}}, "alice/web")
+	h2.o.schedule(ctx)
+	eventually(t, "2 booting", func() bool { return len(h2.instances()) == 2 && h2.instances()[1].State == StateBooting })
+	var api Instance
+	for _, in := range h2.instances() {
+		if in.JobRepo == "alice/api" {
+			api = in
+		}
+	}
+	// The api runner took another api job (3): job 1 must be requeued, and the
+	// web runner (job 2) must not be re-targeted at an api job.
+	h2.o.JobStarted(github.Job{ID: 3, RunnerName: api.RunnerName})
+	h2.o.mu.Lock()
+	_, requeued := h2.o.backlog[1]
+	h2.o.mu.Unlock()
+	if !requeued {
+		t.Fatal("job 1 should be requeued")
+	}
+	for _, in := range h2.instances() {
+		if in.JobRepo == "alice/web" && in.JobID != 2 {
+			t.Fatal("web runner was re-targeted at another repo's job")
+		}
+	}
+}
+
+func TestUserModeWebhookScope(t *testing.T) {
+	h := newHarness(t, userMode)
+	srv := httptest.NewServer(h.o.WebhookHandler())
+	defer srv.Close()
+	send := func(body string) {
+		req, _ := http.NewRequest("POST", srv.URL+"/webhook", strings.NewReader(body))
+		req.Header.Set("X-GitHub-Event", "workflow_job")
+		req.Header.Set("X-Hub-Signature-256", sign("hook", body))
+		resp, err := http.DefaultClient.Do(req)
+		if err != nil {
+			t.Fatal(err)
+		}
+		resp.Body.Close()
+	}
+	send(`{"action":"queued","workflow_job":{"id":5,"labels":["linux"]},"repository":{"full_name":"Alice/dotfiles","private":true,"owner":{"login":"Alice"}}}`)
+	send(`{"action":"queued","workflow_job":{"id":6,"labels":["linux"]},"repository":{"full_name":"bob/x","owner":{"login":"bob"}}}`)
+	send(`{"action":"queued","workflow_job":{"id":7,"labels":["linux"]},"repository":{"full_name":"alice/public-site","private":false,"owner":{"login":"alice"}}}`)
+	bl := h.o.Status().Backlog
+	if len(bl) != 1 || bl[0].ID != 5 {
+		t.Fatalf("want only alice's private job, got %+v", bl)
+	}
+}
+
+func TestPollSkipsPublicRepos(t *testing.T) {
+	h := newHarness(t, func(c *config.Config) { c.GitHub.PollRepos = []string{"acme/site"} })
+	h.gh.mu.Lock()
+	h.gh.public = map[string]bool{"acme/site": true}
+	h.gh.mu.Unlock()
+	h.o.mu.Lock()
+	h.o.backlog[9] = &backlogJob{ID: 9, Repo: "acme/site", Profile: "default", Added: time.Now().Add(-time.Minute)}
+	h.o.mu.Unlock()
+	h.o.pollOnce(context.Background())
+	// Not polled at all: the old backlog entry is neither confirmed nor dropped,
+	// and no runs were listed for it.
+	h.o.mu.Lock()
+	_, ok := h.o.visibility["acme/site"]
+	h.o.mu.Unlock()
+	if !ok {
+		t.Fatal("visibility not checked")
+	}
+	if h.gh.sawPath("GET /repos/acme/site/actions/runs") {
+		t.Fatal("public repo was polled")
+	}
+}
+
+func TestScopeIsCaseInsensitive(t *testing.T) {
+	h := newHarness(t, userMode)
+	if h.o.gh.ScopeFor("Alice/API") != h.o.gh.ScopeFor("alice/api") {
+		t.Fatal("scopes differ by case")
 	}
 }

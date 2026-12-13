@@ -25,18 +25,18 @@ type savedInstance struct {
 }
 
 type savedState struct {
-	Version    int                 `json:"version"`
-	Instances  []savedInstance     `json:"instances"`
-	Backlog    []*backlogJob       `json:"backlog"`
-	Spawned    []*backlogJob       `json:"spawned"`
-	Done       map[int64]time.Time `json:"done"`
-	Registered map[int64]time.Time `json:"registered"`
+	Version    int                    `json:"version"`
+	Instances  []savedInstance        `json:"instances"`
+	Backlog    []*backlogJob          `json:"backlog"`
+	Spawned    []*backlogJob          `json:"spawned"`
+	Done       map[int64]time.Time    `json:"done"`
+	Registered map[int64]registration `json:"registered"`
 }
 
 func (o *Orchestrator) snapshot() ([]byte, error) {
 	o.mu.Lock()
 	defer o.mu.Unlock()
-	s := savedState{Version: 1, Done: o.done, Registered: o.registered}
+	s := savedState{Version: 2, Done: o.done, Registered: o.registered}
 	for _, in := range o.instances {
 		s.Instances = append(s.Instances, savedInstance{Instance: *in, Hostname: in.Hostname, JIT: in.jit,
 			FetchIP: in.fetchIP, Cloned: in.cloned, JobAttempt: in.jobAttempt})
@@ -120,6 +120,10 @@ func (o *Orchestrator) loadState() {
 		o.log.Error("corrupt state file; starting empty", "path", path, "err", err)
 		return
 	}
+	if s.Version != 2 {
+		o.log.Warn("state file from an older version; starting empty (existing containers are adopted)", "path", path)
+		return
+	}
 	o.mu.Lock()
 	defer o.mu.Unlock()
 	for _, si := range s.Instances {
@@ -152,8 +156,8 @@ func (o *Orchestrator) loadState() {
 	for id, t := range s.Done {
 		o.done[id] = t
 	}
-	for id, t := range s.Registered {
-		o.registered[id] = t
+	for id, r := range s.Registered {
+		o.registered[id] = r
 	}
 	for _, b := range s.Spawned {
 		if _, dup := o.backlog[b.ID]; dup {

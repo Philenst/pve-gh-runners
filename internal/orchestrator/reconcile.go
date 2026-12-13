@@ -46,7 +46,40 @@ func (o *Orchestrator) pollOnce(ctx context.Context) {
 	start := time.Now()
 	queued := map[int64]bool{}
 	polled := map[string]bool{}
-	for _, repo := range o.cfg.GitHub.PollRepos {
+	repos := append([]string(nil), o.cfg.GitHub.PollRepos...)
+	if o.cfg.GitHub.PollAllRepos {
+		all, err := o.gh.ListRepos(ctx, o.cfg.GitHub.AllowPublicRepos)
+		if err != nil {
+			if ctx.Err() == nil {
+				o.log.Warn("listing repositories to poll failed", "err", err)
+			}
+		}
+		seen := map[string]bool{}
+		for _, r := range repos {
+			seen[strings.ToLower(r)] = true
+		}
+		for _, r := range all {
+			if !seen[strings.ToLower(r)] {
+				repos = append(repos, r)
+			}
+		}
+	}
+	for _, repo := range repos {
+		// Listed poll_repos are not filtered by ListRepos: apply the same
+		// public-repository rule as the webhook path.
+		if !o.cfg.GitHub.AllowPublicRepos {
+			private, err := o.repoPrivate(ctx, repo)
+			if err != nil {
+				if ctx.Err() == nil {
+					o.log.Warn("checking repository visibility failed; not polling it", "repo", repo, "err", err)
+				}
+				continue
+			}
+			if !private {
+				o.log.Debug("not polling public repository (allow_public_repos is off)", "repo", repo)
+				continue
+			}
+		}
 		jobs, err := o.gh.QueuedJobs(ctx, repo)
 		if err != nil {
 			if ctx.Err() == nil {
@@ -137,16 +170,20 @@ func (o *Orchestrator) reconcileOnce(ctx context.Context) {
 			in.RunnerID, _ = strconv.ParseInt(meta["runner_id"], 10, 64)
 			in.JobID, _ = strconv.ParseInt(meta["job_id"], 10, 64)
 			in.JobRepo = meta["job_repo"]
+			in.Scope = github.Scope(meta["runner_scope"])
 			if t, err := time.Parse(time.RFC3339, meta["created"]); err == nil {
 				in.Created = t
 			}
 		}
 		in.Fetched = in.Created
+		if in.Scope == "" {
+			in.Scope = o.gh.ScopeFor(in.JobRepo)
+		}
 		o.mu.Lock()
 		if o.instances[g.VMID] == nil {
 			o.instances[g.VMID] = in
 			if in.RunnerID != 0 {
-				o.registered[in.RunnerID] = in.Created
+				o.registered[in.RunnerID] = registration{Since: in.Created, Scope: in.Scope}
 			}
 			o.log.Info("adopted existing runner container", "vmid", g.VMID, "runner", in.RunnerName, "status", g.Status)
 		}
@@ -191,7 +228,7 @@ func (o *Orchestrator) reconcileOnce(ctx context.Context) {
 			kill = append(kill, teardown{in, "idle and unknown runner id", StateRunning, false, false})
 			continue
 		}
-		r, err := o.gh.GetRunner(ctx, in.RunnerID)
+		r, err := o.gh.GetRunner(ctx, in.Scope, in.RunnerID)
 		switch {
 		case github.IsStatus(err, 404):
 			kill = append(kill, teardown{in, "runner no longer registered", StateRunning, false, false})
@@ -204,7 +241,7 @@ func (o *Orchestrator) reconcileOnce(ctx context.Context) {
 		default:
 			// Deleting first means GitHub cannot assign it a job while we stop it;
 			// if it just became busy the delete fails and we leave it alone.
-			if err := o.gh.DeleteRunner(ctx, in.RunnerID); err != nil {
+			if err := o.gh.DeleteRunner(ctx, in.Scope, in.RunnerID); err != nil {
 				o.log.Info("idle runner could not be deregistered, leaving it", "runner", in.RunnerName, "err", err)
 				continue
 			}
@@ -265,18 +302,30 @@ func (o *Orchestrator) confirmGone(ctx context.Context, in *Instance) bool {
 // sweepGitHubRunners removes runner registrations we created that no container
 // uses any more (e.g. the container was destroyed while the runner was busy, or
 // the daemon crashed after registering). Runners we did not register are never
-// touched.
+// touched. In user mode registrations live on many repos: one listing each.
 func (o *Orchestrator) sweepGitHubRunners(ctx context.Context) {
 	o.mu.Lock()
-	n := len(o.registered)
-	o.mu.Unlock()
-	if n == 0 {
-		return
+	scopes := map[github.Scope]bool{}
+	for _, r := range o.registered {
+		scopes[r.Scope] = true
 	}
-	runners, err := o.gh.ListRunners(ctx)
+	o.mu.Unlock()
+	for scope := range scopes {
+		if ctx.Err() != nil {
+			return
+		}
+		o.sweepScope(ctx, scope)
+	}
+}
+
+func (o *Orchestrator) sweepScope(ctx context.Context, scope github.Scope) {
+	runners, err := o.gh.ListRunners(ctx, scope)
+	if github.IsStatus(err, 404) {
+		runners, err = nil, nil // repo deleted or app uninstalled: nothing left to clean
+	}
 	if err != nil {
 		if ctx.Err() == nil {
-			o.log.Warn("reconcile: listing GitHub runners failed", "err", err)
+			o.log.Warn("reconcile: listing GitHub runners failed", "scope", scope, "err", err)
 		}
 		return
 	}
@@ -295,26 +344,53 @@ func (o *Orchestrator) sweepGitHubRunners(ctx context.Context) {
 		inUse[in.RunnerID] = true
 	}
 	var stale []github.Runner
-	for id, since := range o.registered {
+	for id, reg := range o.registered {
+		if reg.Scope != scope {
+			continue
+		}
 		r, ok := listed[id]
 		switch {
 		case !ok:
-			if time.Since(since) > time.Minute {
+			if time.Since(reg.Since) > time.Minute {
 				delete(o.registered, id) // gone from GitHub (JIT runners remove themselves)
 			}
-		case !inUse[id] && r.Status == "offline" && !r.Busy && time.Since(since) > 2*time.Minute:
+		case !inUse[id] && r.Status == "offline" && !r.Busy && time.Since(reg.Since) > 2*time.Minute:
 			stale = append(stale, r)
 		}
 	}
 	o.mu.Unlock()
 	for _, r := range stale {
-		if err := o.gh.DeleteRunner(ctx, r.ID); err != nil {
+		if err := o.gh.DeleteRunner(ctx, scope, r.ID); err != nil {
 			o.log.Warn("could not delete orphaned GitHub runner", "runner", r.Name, "err", err)
 			continue
 		}
-		o.log.Info("deleted orphaned GitHub runner", "runner", r.Name)
+		o.log.Info("deleted orphaned GitHub runner", "runner", r.Name, "scope", scope)
 		o.mu.Lock()
 		delete(o.registered, r.ID)
 		o.mu.Unlock()
 	}
+}
+
+// repoPrivate caches repository visibility for an hour.
+func (o *Orchestrator) repoPrivate(ctx context.Context, repo string) (bool, error) {
+	key := strings.ToLower(repo)
+	o.mu.Lock()
+	v, ok := o.visibility[key]
+	o.mu.Unlock()
+	if ok && time.Since(v.at) < time.Hour {
+		return v.private, nil
+	}
+	private, err := o.gh.RepoPrivate(ctx, repo)
+	if err != nil {
+		return false, err
+	}
+	o.mu.Lock()
+	o.visibility[key] = visibility{private: private, at: time.Now()}
+	o.mu.Unlock()
+	return private, nil
+}
+
+type visibility struct {
+	private bool
+	at      time.Time
 }

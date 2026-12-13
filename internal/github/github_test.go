@@ -70,7 +70,7 @@ func TestAppTokenFlow(t *testing.T) {
 		t.Fatal(err)
 	}
 	for i := 0; i < 3; i++ {
-		if _, err := c.ListRunners(context.Background()); err != nil {
+		if _, err := c.ListRunners(context.Background(), c.ScopeFor("")); err != nil {
 			t.Fatal(err)
 		}
 	}
@@ -86,7 +86,46 @@ func TestDeleteRunner404IsSuccess(t *testing.T) {
 	}))
 	defer srv.Close()
 	c, _ := New(Options{APIURL: srv.URL, Repo: "a/b", Token: "t"})
-	if err := c.DeleteRunner(context.Background(), 5); err != nil {
+	if err := c.DeleteRunner(context.Background(), c.ScopeFor(""), 5); err != nil {
 		t.Fatal(err)
+	}
+}
+
+func TestListReposUserToken(t *testing.T) {
+	srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		if r.URL.Path != "/user/repos" || r.URL.Query().Get("affiliation") != "owner" {
+			t.Errorf("unexpected %s", r.URL)
+		}
+		json.NewEncoder(w).Encode([]map[string]any{
+			{"full_name": "alice/a", "private": true, "owner": map[string]any{"login": "alice"}},
+			{"full_name": "alice/old", "private": true, "archived": true, "owner": map[string]any{"login": "alice"}},
+			{"full_name": "org/x", "owner": map[string]any{"login": "org"}},
+		})
+	}))
+	defer srv.Close()
+	c, _ := New(Options{APIURL: srv.URL, User: "Alice", Token: "t"})
+	repos, err := c.ListRepos(context.Background(), false)
+	if err != nil || len(repos) != 1 || repos[0] != "alice/a" {
+		t.Fatalf("%v %v", repos, err)
+	}
+	if c.ScopeFor("alice/a") != "repos/alice/a" {
+		t.Fatal(c.ScopeFor("alice/a"))
+	}
+}
+
+func TestListReposSkipsPublicByDefault(t *testing.T) {
+	srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		json.NewEncoder(w).Encode([]map[string]any{
+			{"full_name": "alice/pub", "owner": map[string]any{"login": "alice"}},
+			{"full_name": "alice/priv", "private": true, "owner": map[string]any{"login": "alice"}},
+		})
+	}))
+	defer srv.Close()
+	c, _ := New(Options{APIURL: srv.URL, User: "alice", Token: "t"})
+	if r, _ := c.ListRepos(context.Background(), false); len(r) != 1 || r[0] != "alice/priv" {
+		t.Fatalf("default: %v", r)
+	}
+	if r, _ := c.ListRepos(context.Background(), true); len(r) != 2 {
+		t.Fatalf("allow public: %v", r)
 	}
 }

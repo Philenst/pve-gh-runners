@@ -20,9 +20,11 @@ proxmox:
   vmid_max: 9199
 
 github:
-  # Exactly one of org / repo.
+  # Exactly one of org / repo / user.
   org: my-org
   # repo: my-user/my-repo
+  # user: my-user        # every repo of a personal account (see README); runners
+                         # are registered on the repo of each job
 
   # Auth option 1: a token.
   #   org scope:  fine-grained PAT with organization "Self-hosted runners: Read and write"
@@ -41,6 +43,8 @@ github:
   # Optional: also poll these repos for queued jobs. Use this instead of webhooks
   # when GitHub cannot reach you; costs API rate limit (~2 calls/repo/interval).
   # poll_repos: [my-org/app, my-org/infra]
+  # poll_all_repos: true   # poll every repo of the org/user (App: every repo it's installed on)
+  # allow_public_repos: false   # jobs from public repos are ignored unless true
   # poll_interval: 60s
 
 name_prefix: ghr          # runner names: ghr-<vmid>-<random>
@@ -72,6 +76,7 @@ profiles:
     swap_mb: 0
     # disk_size: 30G        # grow rootfs; needs a unit (K/M/G/T)
     max_runners: 4
+    # work_folder: /home/runner/work   # default; same paths as GitHub-hosted runners
 
   # - name: docker
   #   labels: [self-hosted, linux, x64, docker]

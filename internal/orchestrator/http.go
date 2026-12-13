@@ -55,6 +55,11 @@ func (o *Orchestrator) WebhookHandler() http.Handler {
 			w.WriteHeader(http.StatusAccepted)
 			return
 		}
+		if !ev.Repository.Private && !o.cfg.GitHub.AllowPublicRepos && ev.Action == "queued" {
+			o.log.Debug("ignoring job from a public repository", "repo", ev.Repository.FullName, "job", ev.WorkflowJob.ID)
+			w.WriteHeader(http.StatusAccepted)
+			return
+		}
 		switch ev.Action {
 		case "queued":
 			o.JobQueued(ev.WorkflowJob, ev.Repository.FullName)
@@ -75,6 +80,9 @@ func (o *Orchestrator) inScope(ev *github.WorkflowJobEvent) bool {
 	owner := ev.Repository.Owner.Login
 	if owner == "" {
 		owner = ev.Organization.Login
+	}
+	if user := o.cfg.GitHub.User; user != "" {
+		return ev.Repository.FullName != "" && equalFold(owner, user)
 	}
 	return equalFold(owner, o.cfg.GitHub.Org)
 }

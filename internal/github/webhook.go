@@ -29,6 +29,7 @@ type WorkflowJobEvent struct {
 	WorkflowJob Job    `json:"workflow_job"`
 	Repository  struct {
 		FullName string `json:"full_name"`
+		Private  bool   `json:"private"`
 		Owner    struct {
 			Login string `json:"login"`
 		} `json:"owner"`
