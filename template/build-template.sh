@@ -32,6 +32,10 @@
 #   --dotnet-versions V   .NET SDK channels, comma-separated, or "all" for GitHub's list
 #                         (8.0,9.0,10.0,11.0) (default: 10.0)
 #   --minimal             small template instead of the GitHub image
+#   --no-slim             keep docs, man pages and Docker's pre-pulled images (Dependabot,
+#                         agentic workflows; ~5 GB, otherwise pulled by the jobs that use
+#                         them). Caches and build leftovers are always removed and freed
+#                         space is discarded.
 #   --no-docker           with --minimal: skip Docker
 #   --storage S           rootfs storage (default: local-lvm)
 #   --disk GB             rootfs size in GB (default: 50; 100 with --groups all; 20 with --minimal)
@@ -61,8 +65,9 @@ VMID="" URL="" STORAGE=local-lvm DISK="" CORES="" MEMORY="" BRIDGE=vmbr0 VLAN=""
 MINIMAL=0 DOCKER=1 EXTRA="" RUNNER_VERSION="" TAG=gh-runner FIREWALL=1 RESUME=0 IMAGES_REF=$IMAGES_PIN TOKEN_FILE=""
 DEFAULT_GROUPS=toolcache,cloud,dotnet,docker,compilers
 ALL_GROUPS=toolcache,cloud,dotnet,docker,compilers,android,haskell,swift,java,browsers,languages,services,devops
-GROUPS_ARG="" DOTNET_VERSIONS=10.0
+GROUPS_ARG="" DOTNET_VERSIONS=10.0 SLIM=1
 HERE=$(cd "$(dirname "$0")" && pwd)
+FULL=0
 ARGS="$*"
 
 while [ $# -gt 0 ]; do
@@ -87,8 +92,9 @@ while [ $# -gt 0 ]; do
     --extra-packages) EXTRA=$2; shift 2 ;;
     --runner-version) RUNNER_VERSION=${2#v}; shift 2 ;;
     --groups) GROUPS_ARG=$2; shift 2 ;;
+    --no-slim) SLIM=0; shift ;;
     --dotnet-versions) DOTNET_VERSIONS=$2; shift 2 ;;
-    -h|--help) sed -n '2,56p' "$0"; exit 0 ;;
+    -h|--help) sed -n '2,60p' "$0"; exit 0 ;;
     *) echo "unknown option $1" >&2; exit 2 ;;
   esac
 done
@@ -197,6 +203,7 @@ if [ "$RESUME" = 1 ]; then
     GROUPS_ARG=$(ct cat /var/lib/ghr-build/groups)
     DOTNET_VERSIONS=$(ct cat /var/lib/ghr-build/dotnet-versions)
   fi
+  if ct test -f /var/lib/ghr-build/slim; then SLIM=$(ct cat /var/lib/ghr-build/slim); fi
 else
   if pct status "$VMID" >/dev/null 2>&1; then die "VMID $VMID already exists (use --resume to continue a failed build)"; fi
 
@@ -237,6 +244,7 @@ else
   put /var/lib/ghr-build/extra "$EXTRA"
   put /var/lib/ghr-build/groups "${GROUPS_ARG:-$DEFAULT_GROUPS}"
   put /var/lib/ghr-build/dotnet-versions "$DOTNET_VERSIONS"
+  put /var/lib/ghr-build/slim "$SLIM"
 fi
 
 if [ "$MINIMAL" = 0 ]; then
@@ -612,6 +620,47 @@ pct push "$VMID" "$HERE/ghr-bootstrap.sh" /usr/local/sbin/ghr-bootstrap.sh --per
 pct push "$VMID" "$HERE/ghr-bootstrap.service" /etc/systemd/system/ghr-bootstrap.service --perms 0644
 put /etc/ghr/orchestrator-url "${URL%/}"
 
+# ---- make the template small ------------------------------------------------------
+# Linked clones share the template's blocks, so its size barely affects how fast
+# runners start; it matters for disk use, full clones, migration and backups.
+# Always: caches and build leftovers no job needs. With slimming (default, except
+# for GitHub's complete image): docs/man pages, and Docker's pre-pulled images,
+# which GitHub bakes in for Dependabot and agentic workflows; they are pulled on
+# demand when a job needs them.
+DO_SLIM=$SLIM
+[ "$FULL" = 1 ] && DO_SLIM=0
+step slim "DO_SLIM=$DO_SLIM
+$(cat <<'EOF'
+du0=$(df -Pm / | awk 'NR==2{print $3}')
+export DEBIAN_FRONTEND=noninteractive
+# Packages that do nothing in a container (the host's kernel is used).
+pkgs=$(dpkg-query -W -f '${Package} ${Status}
+' 'linux-image-*' 'linux-modules-*' 'linux-firmware*' 'linux-headers-*' 'grub-*' 2>/dev/null   | awk '$NF=="installed"{print $1}' || true)
+if [ -n "$pkgs" ]; then echo "purging: $pkgs"; apt-get purge -y $pkgs; fi
+apt-get clean
+rm -f /var/cache/apt/*.bin
+# Caches left by the build tools (as root and the build user).
+rm -rf /root/.cache /root/.npm /root/.nuget /root/.dotnet /root/.local/share/NuGet /root/.azure /root/.gnupg   /root/.cargo/registry /root/go/pkg /root/.gradle /root/.m2 /root/.wget-hsts /root/.pwsh   /home/runner/.cache /var/cache/man /var/crash/* /var/backups/*.gz   /usr/local/share/.cache /var/lib/docker/tmp/*
+if command -v docker >/dev/null && systemctl is-active --quiet docker; then
+  docker builder prune -af >/dev/null || true
+  if [ "$DO_SLIM" = 1 ]; then
+    docker image prune -af
+    docker system df
+  fi
+fi
+if [ "$DO_SLIM" = 1 ]; then
+  # Docs and man pages already installed (copyright files stay). Packages a job
+  # installs later keep theirs, as on GitHub; clones are thrown away anyway.
+  # groff and lintian data are programs' runtime files, not docs: kept.
+  find /usr/share/doc -depth ! -type d ! -name copyright -delete 2>/dev/null || true
+  find /usr/share/doc -depth -type d -empty -delete 2>/dev/null || true
+  rm -rf /usr/share/man/* /usr/share/info/*
+fi
+du1=$(df -Pm / | awk 'NR==2{print $3}')
+echo "slimming freed $((du0 - du1)) MB; used now: $du1 MB"
+EOF
+)"
+
 step finalize "$(cat <<'EOF'
 systemctl enable ghr-bootstrap.service
 # The hostname carries a one-time token: do not send it in DHCP requests.
@@ -639,6 +688,13 @@ EOF
 )"
 pct delsnapshot "$VMID" ghr_step >/dev/null 2>&1 || true
 ct rm -rf /var/lib/ghr-build
+
+# Thin storage (LVM-thin, Ceph, raw files) keeps deleted files' blocks allocated
+# until they are discarded. Needs the snapshot gone first, or nothing is freed.
+# ZFS frees space by itself.
+echo "==> discarding unused blocks"
+pct fstrim "$VMID" 2>&1 || echo "(fstrim not supported on this storage; nothing to do)"
+ct df -h /
 
 pct shutdown "$VMID" --timeout 120 || pct stop "$VMID"
 
