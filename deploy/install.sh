@@ -4,7 +4,21 @@
 set -euo pipefail
 BIN=${1:-./pve-gh-runners}
 HERE=$(cd "$(dirname "$0")" && pwd)
-[ -x "$BIN" ] || { echo "usage: $0 path/to/pve-gh-runners" >&2; exit 2; }
+usage() {
+  cat >&2 <<EOF
+usage: $0 path/to/pve-gh-runners
+
+The argument is the pve-gh-runners program, not a config folder (this script
+creates /etc/pve-gh-runners itself). Download it from the latest release:
+  curl -fLo pve-gh-runners https://github.com/Philenst/pve-gh-runners/releases/latest/download/pve-gh-runners-linux-\$(dpkg --print-architecture)
+  chmod +x pve-gh-runners
+or build it: go build -trimpath -ldflags '-s -w' -o pve-gh-runners ./cmd/pve-gh-runners
+EOF
+  exit 2
+}
+[ -d "$BIN" ] && { echo "error: $BIN is a directory" >&2; usage; }
+[ -f "$BIN" ] && [ -x "$BIN" ] || { echo "error: $BIN is not an executable file" >&2; usage; }
+"$BIN" -version >/dev/null 2>&1 || { echo "error: $BIN does not run here (wrong file or architecture?)" >&2; usage; }
 
 install -m 0755 "$BIN" /usr/local/bin/pve-gh-runners
 id pve-gh-runners >/dev/null 2>&1 || useradd --system --no-create-home --shell /usr/sbin/nologin pve-gh-runners

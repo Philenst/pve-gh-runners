@@ -160,7 +160,10 @@ GitHub does **not** retry failed webhook deliveries. If the daemon can be down o
 The container needs `features: nesting=1`, because the systemd unit's sandboxing uses mount namespaces. The GUI sets this by default; with the CLI, run `pct set <id> --features nesting=1`. Put it on your LAN, not on the runner bridge. Then, as root inside it:
 
 ```sh
-go build -trimpath -ldflags '-s -w' -o pve-gh-runners ./cmd/pve-gh-runners   # or: make build
+# download the latest release (amd64 or arm64)...
+curl -fLo pve-gh-runners https://github.com/Philenst/pve-gh-runners/releases/latest/download/pve-gh-runners-linux-$(dpkg --print-architecture)
+chmod +x pve-gh-runners
+# ...or build it (Go 1.27+): go build -trimpath -ldflags '-s -w' -o pve-gh-runners ./cmd/pve-gh-runners
 ./deploy/install.sh ./pve-gh-runners
 nano /etc/pve-gh-runners/config.yaml               # see config.example.yaml
 runuser -u pve-gh-runners -- pve-gh-runners -config /etc/pve-gh-runners/config.yaml -check
