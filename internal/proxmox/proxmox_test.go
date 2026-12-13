@@ -5,6 +5,7 @@ import (
 	"encoding/json"
 	"net/http"
 	"net/http/httptest"
+	"strings"
 	"testing"
 )
 
@@ -59,5 +60,36 @@ func TestErrorFromStatusLineAndDeleteQuery(t *testing.T) {
 	}
 	if gotQuery != "destroy-unreferenced-disks=1&purge=1" {
 		t.Fatalf("DELETE params must be in the query string, got %q", gotQuery)
+	}
+}
+
+// Some PVE versions send "prefix" as a string (seen in the field).
+func TestLXCAddressesStringPrefix(t *testing.T) {
+	srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		if !strings.HasSuffix(r.URL.Path, "/lxc/123/interfaces") {
+			t.Errorf("unexpected path %s", r.URL.Path)
+		}
+		w.Write([]byte(`{"data":[
+			{"name":"lo","hwaddr":"00:00:00:00:00:00","inet":"127.0.0.1/8",
+			 "ip-addresses":[{"ip-address":"127.0.0.1","ip-address-type":"inet","prefix":"8"}]},
+			{"name":"eth0","hwaddr":"bc:24:11:00:00:01","inet":"10.50.0.175/24","inet6":"fe80::1/64",
+			 "ip-addresses":[{"ip-address":"10.50.0.175","ip-address-type":"inet","prefix":"24"},
+			                 {"ip-address":"fe80::1","ip-address-type":"inet6","prefix":64}]}]}`))
+	}))
+	defer srv.Close()
+	c, _ := New(Options{URL: srv.URL, TokenID: "u@pve!t", TokenSecret: "sec"})
+	addrs, err := c.LXCAddresses(context.Background(), "pve", 123)
+	if err != nil {
+		t.Fatal(err)
+	}
+	found := false
+	for _, a := range addrs {
+		if a == "127.0.0.1" {
+			t.Fatal("loopback included")
+		}
+		found = found || a == "10.50.0.175"
+	}
+	if !found {
+		t.Fatalf("addresses: %v", addrs)
 	}
 }

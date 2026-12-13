@@ -318,9 +318,9 @@ type Interface struct {
 	Inet        string `json:"inet"`  // "10.0.0.5/24"
 	Inet6       string `json:"inet6"` // "fe80::1/64"
 	IPAddresses []struct {
-		Address string `json:"ip-address"`
-		Type    string `json:"ip-address-type"`
-		Prefix  int    `json:"prefix"`
+		Address string  `json:"ip-address"`
+		Type    string  `json:"ip-address-type"`
+		Prefix  FlexInt `json:"prefix"` // a string on some PVE versions
 	} `json:"ip-addresses"`
 }
 
