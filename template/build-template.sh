@@ -94,7 +94,7 @@ echo "==> $(date -Is) build-template.sh $ARGS (log: $LOG)"
 TMPD=$(mktemp -d)
 trap 'rm -rf "$TMPD"' EXIT
 
-ct() { pct exec "$VMID" -- "$@" </dev/null; }
+ct() { pct exec "$VMID" -- env DEBIAN_FRONTEND=noninteractive "$@" </dev/null; }
 # Run a bash snippet as root in the container.
 sh_ct() { ct bash -euo pipefail -c "$1"; }
 # Write a small file into the container.
@@ -249,6 +249,12 @@ EOF
 )"
 reboot_once base-reboot
 
+# Never prompt. Some upstream steps (e.g. configure-environment.sh's
+# dpkg-reconfigure man-db) don't set DEBIAN_FRONTEND and rely on having no
+# terminal; when this script runs in a terminal debconf would open a dialog.
+# GitHub's image ends up with DEBIAN_FRONTEND=noninteractive too.
+step noninteractive "echo 'debconf debconf/frontend select Noninteractive' | debconf-set-selections"
+
 if [ -n "$TOKEN_FILE" ]; then
   echo "==> installing build-time GitHub API token"
   ct mkdir -p /var/tmp/ghr-build
@@ -347,7 +353,7 @@ EOF
 # Packer runs each script as  sudo sh -c 'VARS script'.  sudo's pam_env loads
 # /etc/environment, which later scripts rely on (AGENT_TOOLSDIRECTORY, PIPX_HOME...).
 up() { # up "VARS" script...
-  local vars=$1 s; shift
+  local vars="DEBIAN_FRONTEND=noninteractive $1" s; shift
   for s in "$@"; do
     case "$s" in
       *.ps1) step "$s" "cd /var/tmp/ghr-build && sudo sh -c '$vars pwsh -f $IG/installers/$s'" ;;
