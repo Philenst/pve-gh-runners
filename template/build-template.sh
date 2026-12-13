@@ -146,7 +146,10 @@ echo "==> $(date -Is) build-template.sh $ARGS (log: $LOG)"
 TMPD=$(mktemp -d)
 trap 'rm -rf "$TMPD"' EXIT
 
-ct() { pct exec "$VMID" -- env DEBIAN_FRONTEND=noninteractive "$@" </dev/null; }
+# The caller's locale (often forwarded by SSH) usually isn't generated in the
+# container, and Python-based steps then fail with "unsupported locale
+# setting". C.UTF-8 always exists; it is also what GitHub's runners use.
+ct() { pct exec "$VMID" -- env -u LANGUAGE LANG=C.UTF-8 LC_ALL=C.UTF-8 DEBIAN_FRONTEND=noninteractive "$@" </dev/null; }
 # Run a bash snippet as root in the container.
 sh_ct() { ct bash -euo pipefail -c "$1"; }
 # Write a small file into the container.
@@ -319,6 +322,8 @@ reboot_once base-reboot
 # terminal; when this script runs in a terminal debconf would open a dialog.
 # GitHub's image ends up with DEBIAN_FRONTEND=noninteractive too.
 step noninteractive "echo 'debconf debconf/frontend select Noninteractive' | debconf-set-selections"
+# Default locale for jobs, as on GitHub-hosted runners.
+step locale "echo 'LANG=C.UTF-8' > /etc/default/locale"
 
 if [ -n "$TOKEN_FILE" ]; then
   echo "==> installing build-time GitHub API token"
