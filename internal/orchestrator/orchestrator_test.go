@@ -1,0 +1,769 @@
+package orchestrator
+
+import (
+	"context"
+	"encoding/json"
+	"fmt"
+	"io"
+	"log/slog"
+	"net/http"
+	"net/http/httptest"
+	"os"
+	"path/filepath"
+	"strconv"
+	"strings"
+	"sync"
+	"testing"
+	"time"
+
+	"github.com/ephemeralrunners/pve-gh-runners/internal/config"
+	"github.com/ephemeralrunners/pve-gh-runners/internal/github"
+	"github.com/ephemeralrunners/pve-gh-runners/internal/proxmox"
+)
+
+// ---- fake Proxmox ----
+
+type fakeGuest struct {
+	VMID     int
+	Node     string
+	Name     string
+	Status   string
+	Template int
+	Config   map[string]string
+}
+
+type fakePVE struct {
+	mu        sync.Mutex
+	guests    map[int]*fakeGuest
+	clones    int
+	failClone bool
+	collide   map[int]bool   // clone into these VMIDs races with a foreign guest
+	stale     map[int]string // /cluster/resources reports this status instead of the live one
+	ip        string
+}
+
+func newFakePVE() *fakePVE {
+	return &fakePVE{guests: map[int]*fakeGuest{
+		9000: {VMID: 9000, Node: "pve1", Name: "ghr-template", Status: "stopped", Template: 1, Config: map[string]string{}},
+	}, ip: "127.0.0.1", collide: map[int]bool{}, stale: map[int]string{}}
+}
+
+func (f *fakePVE) ServeHTTP(w http.ResponseWriter, r *http.Request) {
+	f.mu.Lock()
+	defer f.mu.Unlock()
+	_ = r.ParseForm()
+	p := strings.TrimPrefix(r.URL.Path, "/api2/json")
+	parts := strings.Split(strings.Trim(p, "/"), "/")
+	ok := func(v any) { json.NewEncoder(w).Encode(map[string]any{"data": v}) }
+	fail := func(code int, msg string) {
+		w.WriteHeader(code)
+		json.NewEncoder(w).Encode(map[string]any{"data": nil, "message": msg})
+	}
+	if !strings.HasPrefix(r.Header.Get("Authorization"), "PVEAPIToken=") {
+		fail(401, "no auth")
+		return
+	}
+	switch {
+	case p == "/cluster/resources":
+		var out []map[string]any
+		for _, g := range f.guests {
+			st := g.Status
+			if s, ok := f.stale[g.VMID]; ok {
+				st = s
+			}
+			out = append(out, map[string]any{"vmid": g.VMID, "name": g.Name, "node": g.Node, "type": "lxc",
+				"status": st, "template": g.Template, "tags": g.Config["tags"], "uptime": 5})
+		}
+		ok(out)
+	case p == "/cluster/nextid":
+		id := 100
+		for f.guests[id] != nil {
+			id++
+		}
+		ok(strconv.Itoa(id))
+	case strings.HasPrefix(p, "/nodes/") && len(parts) >= 3 && parts[2] == "tasks":
+		ok(map[string]any{"status": "stopped", "exitstatus": "OK"})
+	case strings.HasPrefix(p, "/nodes/") && len(parts) >= 4 && parts[2] == "lxc":
+		node := parts[1]
+		vmid, _ := strconv.Atoi(parts[3])
+		g := f.guests[vmid]
+		rest := strings.Join(parts[4:], "/")
+		upid := fmt.Sprintf("UPID:%s:0000:0000:0000:task:%d:root@pam:", node, vmid)
+		if g == nil {
+			fail(500, fmt.Sprintf("Configuration file 'nodes/%s/lxc/%d.conf' does not exist", node, vmid))
+			return
+		}
+		switch {
+		case rest == "clone" && r.Method == "POST":
+			if f.failClone {
+				fail(500, "clone failed")
+				return
+			}
+			newid, _ := strconv.Atoi(r.Form.Get("newid"))
+			if f.collide[newid] {
+				delete(f.collide, newid)
+				f.guests[newid] = &fakeGuest{VMID: newid, Node: node, Name: "someones-db", Status: "running", Config: map[string]string{}}
+			}
+			if f.guests[newid] != nil {
+				fail(500, fmt.Sprintf("CT %d already exists", newid))
+				return
+			}
+			f.clones++
+			f.guests[newid] = &fakeGuest{VMID: newid, Node: node, Name: r.Form.Get("hostname"), Status: "stopped",
+				Config: map[string]string{"description": r.Form.Get("description")}}
+			ok(upid)
+		case rest == "config" && r.Method == "PUT":
+			for k := range r.Form {
+				g.Config[k] = r.Form.Get(k)
+			}
+			ok(nil)
+		case rest == "config" && r.Method == "GET":
+			ok(g.Config)
+		case rest == "status/start":
+			g.Status = "running"
+			ok(upid)
+		case rest == "status/stop":
+			g.Status = "stopped"
+			ok(upid)
+		case rest == "status/current":
+			ok(map[string]any{"status": g.Status, "name": g.Name, "template": g.Template})
+		case rest == "interfaces":
+			ok([]map[string]any{{"name": "lo", "inet": "127.0.0.1/8"}, {"name": "eth0", "inet": f.ip + "/24"}})
+		case rest == "" && r.Method == "DELETE":
+			if g.Status != "stopped" {
+				fail(500, "CT is running")
+				return
+			}
+			delete(f.guests, vmid)
+			ok(upid)
+		default:
+			fail(501, "not implemented: "+r.Method+" "+p)
+		}
+	default:
+		fail(501, "not implemented: "+r.Method+" "+p)
+	}
+}
+
+func (f *fakePVE) setStatus(vmid int, s string) {
+	f.mu.Lock()
+	defer f.mu.Unlock()
+	f.guests[vmid].Status = s
+}
+
+func (f *fakePVE) count() int {
+	f.mu.Lock()
+	defer f.mu.Unlock()
+	return len(f.guests) - 1
+}
+
+// ---- fake GitHub ----
+
+type fakeGH struct {
+	mu      sync.Mutex
+	runners map[int64]*github.Runner
+	nextID  int64
+	labels  [][]string
+}
+
+func (f *fakeGH) ServeHTTP(w http.ResponseWriter, r *http.Request) {
+	f.mu.Lock()
+	defer f.mu.Unlock()
+	p := r.URL.Path
+	switch {
+	case r.Method == "POST" && strings.HasSuffix(p, "/actions/runners/generate-jitconfig"):
+		var in struct {
+			Name   string   `json:"name"`
+			Labels []string `json:"labels"`
+		}
+		body, _ := io.ReadAll(r.Body)
+		json.Unmarshal(body, &in)
+		f.nextID++
+		f.labels = append(f.labels, in.Labels)
+		rn := &github.Runner{ID: f.nextID, Name: in.Name, Status: "offline"}
+		f.runners[rn.ID] = rn
+		w.WriteHeader(201)
+		json.NewEncoder(w).Encode(map[string]any{"runner": rn, "encoded_jit_config": "JIT-" + in.Name})
+	case r.Method == "GET" && strings.HasSuffix(p, "/actions/runs"):
+		json.NewEncoder(w).Encode(map[string]any{"total_count": 0, "workflow_runs": []any{}})
+	case r.Method == "GET" && strings.HasSuffix(p, "/actions/runners"):
+		var list []*github.Runner
+		for _, rn := range f.runners {
+			list = append(list, rn)
+		}
+		json.NewEncoder(w).Encode(map[string]any{"total_count": len(list), "runners": list})
+	case strings.Contains(p, "/actions/runners/"):
+		id, _ := strconv.ParseInt(p[strings.LastIndex(p, "/")+1:], 10, 64)
+		rn := f.runners[id]
+		if rn == nil {
+			w.WriteHeader(404)
+			io.WriteString(w, `{"message":"Not Found"}`)
+			return
+		}
+		if r.Method == "DELETE" {
+			if rn.Busy {
+				w.WriteHeader(422)
+				io.WriteString(w, `{"message":"busy"}`)
+				return
+			}
+			delete(f.runners, id)
+			w.WriteHeader(204)
+			return
+		}
+		json.NewEncoder(w).Encode(rn)
+	default:
+		w.WriteHeader(404)
+		io.WriteString(w, `{"message":"Not Found"}`)
+	}
+}
+
+func (f *fakeGH) count() int {
+	f.mu.Lock()
+	defer f.mu.Unlock()
+	return len(f.runners)
+}
+
+// ---- harness ----
+
+type harness struct {
+	o   *Orchestrator
+	pve *fakePVE
+	gh  *fakeGH
+	jit *httptest.Server
+	cfg *config.Config
+}
+
+func newHarness(t *testing.T, mutate func(*config.Config)) *harness {
+	t.Helper()
+	fp := newFakePVE()
+	fg := &fakeGH{runners: map[int64]*github.Runner{}}
+	ps := httptest.NewServer(fp)
+	gs := httptest.NewServer(fg)
+	t.Cleanup(ps.Close)
+	t.Cleanup(gs.Close)
+
+	dir := t.TempDir()
+	yaml := fmt.Sprintf(`
+proxmox: {url: %q, token_id: "u@pve!t", token_secret: s}
+github: {api_url: %q, org: acme, token: x, webhook_secret: hook}
+max_runners: 2
+boot_timeout: 2s
+idle_timeout: 2s
+profiles:
+  - {name: default, labels: [linux, x64], node: pve1, template: 9000}
+`, ps.URL, gs.URL)
+	path := filepath.Join(dir, "c.yaml")
+	os.WriteFile(path, []byte(yaml), 0o600)
+	cfg, err := config.Load(path)
+	if err != nil {
+		t.Fatal(err)
+	}
+	cfg.StateFile = ""
+	if mutate != nil {
+		mutate(cfg)
+	}
+	pc, _ := proxmox.New(proxmox.Options{URL: ps.URL, TokenID: "u@pve!t", TokenSecret: "s"})
+	gc, _ := github.New(github.Options{APIURL: gs.URL, Org: "acme", Token: "x"})
+	log := slog.New(slog.NewTextHandler(io.Discard, nil))
+	if testing.Verbose() {
+		log = slog.New(slog.NewTextHandler(os.Stderr, &slog.HandlerOptions{Level: slog.LevelDebug}))
+	}
+	o := New(cfg, pc, gc, log)
+	o.startGrace = 0 // the fake PVE has no stats lag
+	js := httptest.NewServer(o.RunnerHandler())
+	t.Cleanup(js.Close)
+	return &harness{o: o, pve: fp, gh: fg, jit: js, cfg: cfg}
+}
+
+func eventually(t *testing.T, what string, cond func() bool) {
+	t.Helper()
+	deadline := time.Now().Add(5 * time.Second)
+	for time.Now().Before(deadline) {
+		if cond() {
+			return
+		}
+		time.Sleep(10 * time.Millisecond)
+	}
+	t.Fatalf("timed out waiting for %s", what)
+}
+
+func (h *harness) instances() []Instance { return h.o.Status().Instances }
+
+func (h *harness) fetch(t *testing.T, host string) (int, string) {
+	resp, err := http.Get(h.jit.URL + "/jit/" + host)
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer resp.Body.Close()
+	b, _ := io.ReadAll(resp.Body)
+	return resp.StatusCode, string(b)
+}
+
+// ---- tests ----
+
+func TestFullLifecycle(t *testing.T) {
+	h := newHarness(t, nil)
+	ctx := context.Background()
+
+	h.o.JobQueued(github.Job{ID: 1, Labels: []string{"self-hosted", "Linux", "X64"}}, "acme/app")
+	h.o.JobQueued(github.Job{ID: 1, Labels: []string{"self-hosted", "linux", "x64"}}, "acme/app") // duplicate
+	h.o.JobQueued(github.Job{ID: 2, Labels: []string{"self-hosted", "gpu"}}, "acme/app")          // no profile
+	h.o.schedule(ctx)
+	eventually(t, "container booting", func() bool {
+		in := h.instances()
+		return len(in) == 1 && in[0].State == StateBooting
+	})
+	if h.pve.count() != 1 || h.gh.count() != 1 {
+		t.Fatalf("want 1 container and 1 runner, got %d/%d", h.pve.count(), h.gh.count())
+	}
+	in := h.instances()[0]
+	g := h.pve.guests[in.VMID]
+	if !strings.Contains(g.Config["tags"], "gh-runner") || !strings.Contains(g.Config["description"], "runner_id=1") {
+		t.Fatalf("container config not set: %v", g.Config)
+	}
+	if got := h.gh.labels[0]; strings.Join(got, ",") != "self-hosted,linux,x64" {
+		t.Fatalf("jit labels = %v", got)
+	}
+
+	if code, _ := h.fetch(t, "ghr-1-000000000000000000000000"); code != 410 {
+		t.Fatalf("unknown host: got %d", code)
+	}
+	code, body := h.fetch(t, in.Hostname)
+	if code != 200 || body != "JIT-"+in.RunnerName {
+		t.Fatalf("fetch: %d %q", code, body)
+	}
+	// The same address may fetch again shortly after (lost response) ...
+	if code, body2 := h.fetch(t, in.Hostname); code != 200 || body2 != body {
+		t.Fatalf("re-fetch within grace: %d", code)
+	}
+	// ... but not after the grace period.
+	h.o.mu.Lock()
+	h.o.refetchGrace = 0
+	h.o.expireJITLocked()
+	h.o.mu.Unlock()
+	if code, _ := h.fetch(t, in.Hostname); code != 410 {
+		t.Fatalf("fetch after grace must fail, got %d", code)
+	}
+	if h.instances()[0].State != StateRunning {
+		t.Fatal("not running after fetch")
+	}
+
+	// Job runs, container powers off -> reconcile destroys it.
+	h.o.JobStarted(github.Job{ID: 1, RunnerName: in.RunnerName})
+	h.pve.setStatus(in.VMID, "stopped")
+	h.o.reconcileOnce(ctx)
+	if h.pve.count() != 0 || len(h.instances()) != 0 {
+		t.Fatalf("container not destroyed: pve=%d inst=%d", h.pve.count(), len(h.instances()))
+	}
+	if h.gh.count() != 0 {
+		t.Fatalf("runner not deregistered")
+	}
+}
+
+func TestCapacityAndBacklog(t *testing.T) {
+	h := newHarness(t, nil)
+	ctx := context.Background()
+	for i := int64(1); i <= 5; i++ {
+		h.o.JobQueued(github.Job{ID: i, Labels: []string{"self-hosted"}}, "acme/app")
+	}
+	h.o.schedule(ctx)
+	h.o.schedule(ctx) // must not over-provision while the first two are in flight
+	eventually(t, "2 booting", func() bool {
+		n := 0
+		for _, in := range h.instances() {
+			if in.State == StateBooting {
+				n++
+			}
+		}
+		return n == 2
+	})
+	if h.pve.count() != 2 || len(h.o.Status().Backlog) != 3 {
+		t.Fatalf("want 2 containers + 3 backlog, got %d + %d", h.pve.count(), len(h.o.Status().Backlog))
+	}
+	// Job 3 gets picked up elsewhere -> leaves backlog.
+	h.o.JobStarted(github.Job{ID: 3, RunnerName: "someone-else"})
+	if len(h.o.Status().Backlog) != 2 {
+		t.Fatal("started job not removed from backlog")
+	}
+	// Free a slot: one runner fetches its config, runs a job and powers off.
+	first := h.instances()[0]
+	if code, _ := h.fetch(t, first.Hostname); code != 200 {
+		t.Fatal("fetch failed")
+	}
+	h.o.JobStarted(github.Job{ID: first.JobID, RunnerName: first.RunnerName})
+	h.pve.setStatus(first.VMID, "stopped")
+	h.o.reconcileOnce(ctx)
+	h.o.schedule(ctx)
+	eventually(t, "replacement", func() bool { return h.pve.count() == 2 && len(h.o.Status().Backlog) == 1 })
+}
+
+func TestBootTimeoutRequeues(t *testing.T) {
+	h := newHarness(t, nil)
+	ctx := context.Background()
+	h.o.JobQueued(github.Job{ID: 7, Labels: []string{"linux"}}, "acme/app")
+	h.o.schedule(ctx)
+	eventually(t, "booting", func() bool { in := h.instances(); return len(in) == 1 && in[0].State == StateBooting })
+	h.o.mu.Lock()
+	for _, in := range h.o.instances {
+		in.Created = time.Now().Add(-time.Minute)
+	}
+	h.o.mu.Unlock()
+	h.o.reconcileOnce(ctx)
+	if h.pve.count() != 0 || h.gh.count() != 0 {
+		t.Fatal("stuck container not cleaned up")
+	}
+	bl := h.o.Status().Backlog
+	if len(bl) != 1 || bl[0].ID != 7 || bl[0].Attempts != 1 {
+		t.Fatalf("job not requeued: %+v", bl)
+	}
+}
+
+func TestProvisionFailureCleansUp(t *testing.T) {
+	h := newHarness(t, nil)
+	h.pve.failClone = true
+	h.o.JobQueued(github.Job{ID: 9, Labels: []string{"linux"}}, "acme/app")
+	h.o.schedule(context.Background())
+	eventually(t, "cleanup", func() bool {
+		return len(h.instances()) == 0 && h.gh.count() == 0 && len(h.o.Status().Backlog) == 1
+	})
+	h.o.mu.Lock()
+	defer h.o.mu.Unlock()
+	if len(h.o.pending) != 0 {
+		t.Fatal("pending leaked")
+	}
+}
+
+func TestIdleRunnerRemoved(t *testing.T) {
+	h := newHarness(t, nil)
+	ctx := context.Background()
+	h.o.JobQueued(github.Job{ID: 1, Labels: []string{"linux"}}, "acme/app")
+	h.o.schedule(ctx)
+	eventually(t, "booting", func() bool { in := h.instances(); return len(in) == 1 && in[0].State == StateBooting })
+	in := h.instances()[0]
+	h.fetch(t, in.Hostname)
+
+	// Busy runners are kept.
+	h.gh.mu.Lock()
+	h.gh.runners[in.RunnerID].Busy = true
+	h.gh.mu.Unlock()
+	h.o.mu.Lock()
+	h.o.instances[in.VMID].Fetched = time.Now().Add(-time.Hour)
+	h.o.mu.Unlock()
+	h.o.reconcileOnce(ctx)
+	if h.pve.count() != 1 {
+		t.Fatal("busy runner destroyed")
+	}
+
+	// Idle ones are not.
+	h.gh.mu.Lock()
+	h.gh.runners[in.RunnerID].Busy = false
+	h.gh.mu.Unlock()
+	h.o.mu.Lock()
+	h.o.instances[in.VMID].Busy = false
+	h.o.mu.Unlock()
+	h.o.reconcileOnce(ctx)
+	if h.pve.count() != 0 || h.gh.count() != 0 {
+		t.Fatalf("idle runner not removed: pve=%d gh=%d", h.pve.count(), h.gh.count())
+	}
+}
+
+func TestAdoptAfterRestartAndOrphanSweep(t *testing.T) {
+	h := newHarness(t, nil)
+	ctx := context.Background()
+	h.o.JobQueued(github.Job{ID: 1, Labels: []string{"linux"}}, "acme/app")
+	h.o.schedule(ctx)
+	eventually(t, "booting", func() bool { in := h.instances(); return len(in) == 1 && in[0].State == StateBooting })
+	old := h.instances()[0]
+
+	// An orphaned offline runner that looks like ours, and an unrelated one.
+	h.gh.mu.Lock()
+	h.gh.runners[100] = &github.Runner{ID: 100, Name: "ghr-555-abcdef", Status: "offline"}
+	h.gh.runners[101] = &github.Runner{ID: 101, Name: "build-box", Status: "offline"}
+	h.gh.runners[102] = &github.Runner{ID: 102, Name: "ghr-556-abcdef", Status: "offline"} // looks like ours, isn't
+	h.gh.mu.Unlock()
+	h.o.mu.Lock()
+	h.o.registered[100] = time.Now().Add(-time.Hour)
+	h.o.mu.Unlock()
+	h.o.saveState() // no-op without a state file; registered IDs carried over below
+
+	// "Restart": a fresh orchestrator against the same backends.
+	pc, _ := proxmox.New(proxmox.Options{URL: h.o.cfg.Proxmox.URL, TokenID: "u@pve!t", TokenSecret: "s"})
+	o2 := New(h.cfg, pc, h.o.gh, h.o.log)
+	o2.startGrace = 0
+	o2.registered[100] = time.Now().Add(-time.Hour)
+	o2.reconcileOnce(ctx)
+	st := o2.Status()
+	if len(st.Instances) != 1 || !st.Instances[0].Adopted || st.Instances[0].RunnerID != old.RunnerID || st.Instances[0].Profile != "default" {
+		t.Fatalf("not adopted correctly: %+v", st.Instances)
+	}
+	h.gh.mu.Lock()
+	_, orphan := h.gh.runners[100]
+	_, other := h.gh.runners[101]
+	_, mine := h.gh.runners[old.RunnerID]
+	_, lookalike := h.gh.runners[102]
+	h.gh.mu.Unlock()
+	if orphan || !other || !mine || !lookalike {
+		t.Fatalf("sweep wrong: orphan=%v other=%v mine=%v lookalike=%v", orphan, other, mine, lookalike)
+	}
+}
+
+func TestSourceIPVerification(t *testing.T) {
+	h := newHarness(t, nil)
+	h.pve.ip = "10.9.9.9"
+	h.o.JobQueued(github.Job{ID: 1, Labels: []string{"linux"}}, "acme/app")
+	h.o.schedule(context.Background())
+	eventually(t, "booting", func() bool { in := h.instances(); return len(in) == 1 && in[0].State == StateBooting })
+	host := h.instances()[0].Hostname
+	if code, _ := h.fetch(t, host); code != 403 {
+		t.Fatalf("want 403 from wrong IP, got %d", code)
+	}
+	h.pve.mu.Lock()
+	h.pve.ip = "127.0.0.1"
+	h.pve.mu.Unlock()
+	if code, _ := h.fetch(t, host); code != 200 {
+		t.Fatalf("want 200 after 403 (not consumed), got %d", code)
+	}
+}
+
+func TestWebhook(t *testing.T) {
+	h := newHarness(t, nil)
+	srv := httptest.NewServer(h.o.WebhookHandler())
+	defer srv.Close()
+	body := `{"action":"queued","workflow_job":{"id":42,"labels":["self-hosted","linux"]},"repository":{"full_name":"acme/app","owner":{"login":"ACME"}}}`
+	send := func(sig string) int {
+		req, _ := http.NewRequest("POST", srv.URL+"/webhook", strings.NewReader(body))
+		req.Header.Set("X-GitHub-Event", "workflow_job")
+		req.Header.Set("X-Hub-Signature-256", sig)
+		resp, err := http.DefaultClient.Do(req)
+		if err != nil {
+			t.Fatal(err)
+		}
+		resp.Body.Close()
+		return resp.StatusCode
+	}
+	if send("sha256=00") != 401 {
+		t.Fatal("bad signature accepted")
+	}
+	if send(sign("hook", body)) != 202 {
+		t.Fatal("good signature rejected")
+	}
+	if bl := h.o.Status().Backlog; len(bl) != 1 || bl[0].ID != 42 {
+		t.Fatalf("backlog = %+v", bl)
+	}
+	// Events for other orgs (e.g. other installations of the same App) are ignored.
+	body = `{"action":"queued","workflow_job":{"id":43,"labels":["self-hosted","linux"]},"repository":{"full_name":"evil/app","owner":{"login":"evil"}}}`
+	if send(sign("hook", body)) != 202 || len(h.o.Status().Backlog) != 1 {
+		t.Fatal("foreign org event accepted")
+	}
+}
+
+func TestVMIDCollisionNeverTouchesForeignGuest(t *testing.T) {
+	h := newHarness(t, nil)
+	h.pve.collide[100] = true
+	h.o.JobQueued(github.Job{ID: 1, Labels: []string{"linux"}}, "acme/app")
+	h.o.schedule(context.Background())
+	eventually(t, "booting", func() bool { in := h.instances(); return len(in) == 1 && in[0].State == StateBooting })
+	in := h.instances()[0]
+	if in.VMID == 100 {
+		t.Fatal("used the colliding VMID")
+	}
+	h.pve.mu.Lock()
+	foreign := h.pve.guests[100]
+	h.pve.mu.Unlock()
+	if foreign == nil || foreign.Name != "someones-db" || foreign.Status != "running" {
+		t.Fatalf("foreign guest was touched: %+v", foreign)
+	}
+}
+
+func TestDestroyRefusesRenamedGuest(t *testing.T) {
+	h := newHarness(t, nil)
+	ctx := context.Background()
+	h.o.JobQueued(github.Job{ID: 1, Labels: []string{"linux"}}, "acme/app")
+	h.o.schedule(ctx)
+	eventually(t, "booting", func() bool { in := h.instances(); return len(in) == 1 && in[0].State == StateBooting })
+	vmid := h.instances()[0].VMID
+	// Someone replaced our container with their own at the same VMID.
+	h.pve.mu.Lock()
+	h.pve.guests[vmid] = &fakeGuest{VMID: vmid, Node: "pve1", Name: "prod-web", Status: "running", Config: map[string]string{}}
+	h.pve.mu.Unlock()
+	h.o.reconcileOnce(ctx)
+	h.pve.mu.Lock()
+	g := h.pve.guests[vmid]
+	h.pve.mu.Unlock()
+	if g == nil || g.Status != "running" {
+		t.Fatal("destroyed a guest that is not ours")
+	}
+	if len(h.instances()) != 0 {
+		t.Fatal("instance not forgotten")
+	}
+}
+
+func TestRunnerTakesOtherJobRequeuesOriginal(t *testing.T) {
+	h := newHarness(t, func(c *config.Config) { c.MaxRunners = 1; c.Profiles[0].MaxRunners = 1 })
+	ctx := context.Background()
+	h.o.JobQueued(github.Job{ID: 1, Labels: []string{"linux"}}, "acme/app")
+	h.o.schedule(ctx)
+	eventually(t, "booting", func() bool { in := h.instances(); return len(in) == 1 && in[0].State == StateBooting })
+	h.o.JobQueued(github.Job{ID: 2, Labels: []string{"linux"}}, "acme/app") // waits: capacity 1
+	in := h.instances()[0]
+	// GitHub gives our runner job 2 instead of job 1.
+	h.o.JobStarted(github.Job{ID: 2, RunnerName: in.RunnerName})
+	bl := h.o.Status().Backlog
+	if len(bl) != 1 || bl[0].ID != 1 {
+		t.Fatalf("job 1 should be back in the backlog, got %+v", bl)
+	}
+}
+
+func TestRestartFromStateFile(t *testing.T) {
+	statePath := filepath.Join(t.TempDir(), "state.json")
+	h := newHarness(t, func(c *config.Config) { c.StateFile = statePath })
+	ctx := context.Background()
+	h.o.JobQueued(github.Job{ID: 1, Labels: []string{"linux"}}, "acme/app")
+	h.o.schedule(ctx)
+	eventually(t, "booting", func() bool { in := h.instances(); return len(in) == 1 && in[0].State == StateBooting })
+	h.o.JobQueued(github.Job{ID: 2, Labels: []string{"gpu"}}, "acme/app") // ignored
+	h.o.mu.Lock()
+	h.o.backlog[3] = &backlogJob{ID: 3, Repo: "acme/app", Profile: "default", Added: time.Now(), NotBefore: time.Now().Add(time.Hour)}
+	h.o.mu.Unlock()
+	host := h.instances()[0].Hostname
+	h.o.saveState()
+	if fi, err := os.Stat(statePath); err != nil || fi.Mode().Perm() != 0o600 {
+		t.Fatalf("state file: %v %v", fi, err)
+	}
+
+	pc, _ := proxmox.New(proxmox.Options{URL: h.cfg.Proxmox.URL, TokenID: "u@pve!t", TokenSecret: "s"})
+	o2 := New(h.cfg, pc, h.o.gh, h.o.log)
+	o2.startGrace = 0
+	o2.loadState()
+	o2.reconcileOnce(ctx)
+	if bl := o2.Status().Backlog; len(bl) != 1 || bl[0].ID != 3 {
+		t.Fatalf("backlog not restored: %+v", bl)
+	}
+	js := httptest.NewServer(o2.RunnerHandler())
+	defer js.Close()
+	resp, err := http.Get(js.URL + "/jit/" + host)
+	if err != nil {
+		t.Fatal(err)
+	}
+	b, _ := io.ReadAll(resp.Body)
+	resp.Body.Close()
+	if resp.StatusCode != 200 || !strings.HasPrefix(string(b), "JIT-") {
+		t.Fatalf("JIT not served after restart: %d %s", resp.StatusCode, b)
+	}
+}
+
+func TestStatusDoesNotLeakHostname(t *testing.T) {
+	h := newHarness(t, nil)
+	h.o.JobQueued(github.Job{ID: 1, Labels: []string{"linux"}}, "acme/app")
+	h.o.schedule(context.Background())
+	eventually(t, "booting", func() bool { in := h.instances(); return len(in) == 1 && in[0].State == StateBooting })
+	resp, err := http.Get(h.jit.URL + "/status")
+	if err != nil {
+		t.Fatal(err)
+	}
+	b, _ := io.ReadAll(resp.Body)
+	resp.Body.Close()
+	if strings.Contains(string(b), h.instances()[0].Hostname) || strings.Contains(string(b), "JIT-") {
+		t.Fatalf("status leaks secrets: %s", b)
+	}
+}
+
+func TestStoppedBeforeFetchRequeues(t *testing.T) {
+	h := newHarness(t, nil)
+	ctx := context.Background()
+	h.o.JobQueued(github.Job{ID: 5, Labels: []string{"linux"}}, "acme/app")
+	h.o.schedule(ctx)
+	eventually(t, "booting", func() bool { in := h.instances(); return len(in) == 1 && in[0].State == StateBooting })
+	h.pve.setStatus(h.instances()[0].VMID, "stopped")
+	h.o.reconcileOnce(ctx)
+	if bl := h.o.Status().Backlog; len(bl) != 1 || bl[0].ID != 5 {
+		t.Fatalf("want job 5 requeued, got %+v", bl)
+	}
+}
+
+func bootOne(t *testing.T, h *harness, job int64) Instance {
+	t.Helper()
+	h.o.JobQueued(github.Job{ID: job, Labels: []string{"linux"}}, "acme/app")
+	h.o.schedule(context.Background())
+	var out Instance
+	eventually(t, "booting", func() bool {
+		for _, in := range h.instances() {
+			if in.JobID == job && in.State == StateBooting {
+				out = in
+				return true
+			}
+		}
+		return false
+	})
+	return out
+}
+
+func TestStaleClusterStatusDoesNotKill(t *testing.T) {
+	h := newHarness(t, nil)
+	in := bootOne(t, h, 1)
+	h.pve.mu.Lock()
+	h.pve.stale[in.VMID] = "stopped" // pvestatd has not caught up with the start
+	h.pve.mu.Unlock()
+	h.o.reconcileOnce(context.Background())
+	if h.pve.count() != 1 || len(h.instances()) != 1 {
+		t.Fatal("running container destroyed on stale cluster status")
+	}
+}
+
+func TestRunnerExitedWithoutJobRequeues(t *testing.T) {
+	h := newHarness(t, nil)
+	in := bootOne(t, h, 8)
+	h.fetch(t, in.Hostname)
+	h.pve.setStatus(in.VMID, "stopped") // runner crashed before taking job 8
+	h.o.reconcileOnce(context.Background())
+	bl := h.o.Status().Backlog
+	if len(bl) != 1 || bl[0].ID != 8 || bl[0].Attempts != 0 {
+		t.Fatalf("job 8 should be requeued without counting an attempt: %+v", bl)
+	}
+}
+
+func TestRunnersSwappingJobsDoNotRequeue(t *testing.T) {
+	h := newHarness(t, nil)
+	a := bootOne(t, h, 1)
+	b := bootOne(t, h, 2)
+	h.o.JobStarted(github.Job{ID: 2, RunnerName: a.RunnerName})
+	if len(h.o.Status().Backlog) != 0 {
+		t.Fatal("swap caused a requeue")
+	}
+	h.o.JobStarted(github.Job{ID: 1, RunnerName: b.RunnerName})
+	if len(h.o.Status().Backlog) != 0 {
+		t.Fatal("swap caused a requeue")
+	}
+	if total, _ := h.o.countsLocked(); total != 2 {
+		t.Fatalf("extra runner provisioned: %d", total)
+	}
+}
+
+func TestPollDropsJobsNoLongerQueued(t *testing.T) {
+	h := newHarness(t, func(c *config.Config) { c.GitHub.PollRepos = []string{"acme/app"} })
+	h.o.mu.Lock()
+	h.o.backlog[9] = &backlogJob{ID: 9, Repo: "acme/app", Profile: "default", Added: time.Now().Add(-time.Minute)}
+	h.o.backlog[10] = &backlogJob{ID: 10, Repo: "acme/other", Profile: "default", Added: time.Now().Add(-time.Minute)}
+	h.o.mu.Unlock()
+	h.o.pollOnce(context.Background())
+	bl := h.o.Status().Backlog
+	if len(bl) != 1 || bl[0].ID != 10 {
+		t.Fatalf("want only the unpolled repo's job left, got %+v", bl)
+	}
+}
+
+func TestQueuedAgainAfterRunnerLost(t *testing.T) {
+	h := newHarness(t, nil)
+	in := bootOne(t, h, 4)
+	// Container vanished (e.g. destroyed by hand) and its teardown ran.
+	h.o.mu.Lock()
+	inst := h.o.instances[in.VMID]
+	h.o.mu.Unlock()
+	h.o.destroy(context.Background(), inst, "test")
+	h.o.mu.Lock()
+	h.o.spawned[4] = &backlogJob{ID: 4, Repo: "acme/app", Profile: "default", Added: time.Now(), SpawnedAt: time.Now().Add(-time.Hour)}
+	h.o.mu.Unlock()
+	h.o.JobQueued(github.Job{ID: 4, Labels: []string{"linux"}}, "acme/app") // poll says still queued
+	if bl := h.o.Status().Backlog; len(bl) != 1 || bl[0].ID != 4 {
+		t.Fatalf("job not queued again: %+v", bl)
+	}
+}

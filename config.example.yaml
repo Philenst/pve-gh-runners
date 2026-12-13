@@ -1,0 +1,82 @@
+# pve-gh-runners configuration. ${ENV_VARS} are expanded.
+
+# GitHub sends webhooks here. Expose ONLY this port to the internet (reverse proxy,
+# Cloudflare tunnel, ...). Path: /webhook
+webhook_listen: ":8080"
+# Runner containers fetch their one-time JIT config here. Keep it LAN-only.
+# The template's --orchestrator-url must point at this.
+runner_listen: ":8081"
+# Operator status page (GET /status). Shows repo names, so keep it local.
+status_listen: "127.0.0.1:8082"   # "" disables it
+
+proxmox:
+  url: https://pve.lan:8006
+  token_id: ghrunners@pve!orchestrator
+  token_secret_file: /etc/pve-gh-runners/pve-token   # or token_secret: ...
+  insecure_tls: false        # true to accept PVE's self-signed cert (or set ca_file)
+  # ca_file: /etc/pve-gh-runners/pve-root-ca.pem     # /etc/pve/pve-root-ca.pem on the host
+  # Allocate runner VMIDs from this range (recommended). Omit to use the next free id.
+  vmid_min: 9100
+  vmid_max: 9199
+
+github:
+  # Exactly one of org / repo.
+  org: my-org
+  # repo: my-user/my-repo
+
+  # Auth option 1: a token.
+  #   org scope:  fine-grained PAT with organization "Self-hosted runners: Read and write"
+  #   repo scope: fine-grained PAT with repository "Administration: Read and write"
+  #               (+ "Actions: Read" if you use poll_repos)
+  # token_file: /etc/pve-gh-runners/github-token
+  # Auth option 2 (recommended for orgs): a GitHub App with the same permissions.
+  app_id: "123456"
+  installation_id: 12345678
+  private_key_file: /etc/pve-gh-runners/github-app.pem
+
+  # Webhook: org (or repo) settings -> Webhooks -> payload URL https://<host>/webhook,
+  # content type application/json, this secret, event "Workflow jobs" only.
+  webhook_secret_file: /etc/pve-gh-runners/webhook-secret
+
+  # Optional: also poll these repos for queued jobs. Use this instead of webhooks
+  # when GitHub cannot reach you; costs API rate limit (~2 calls/repo/interval).
+  # poll_repos: [my-org/app, my-org/infra]
+  # poll_interval: 60s
+
+name_prefix: ghr          # runner names: ghr-<vmid>-<random>
+tag: gh-runner            # Proxmox tag on created containers (build the template with
+                          # the same --tag). Use a distinct tag per daemon if you run several.
+max_runners: 4            # global cap on concurrent runner containers
+
+boot_timeout: 5m          # container must fetch its config within this
+idle_timeout: 15m         # registered runner with no job by then is removed
+max_lifetime: 6h          # hard limit per container (GitHub's job limit is 6h)
+reconcile_interval: 30s
+backlog_ttl: 24h
+verify_source_ip: true    # JIT fetch must come from the container's own IP (needs PVE >= 8.1;
+                          # set false if runners reach the daemon through NAT)
+state_file: /var/lib/pve-gh-runners/state.json   # "-" disables persistence
+
+profiles:
+  # Jobs are matched to the first profile whose labels contain every label in
+  # the job's runs-on (case-insensitive). "self-hosted" is added automatically.
+  - name: default
+    labels: [self-hosted, linux, x64, proxmox]
+    node: pve1              # node holding the template
+    template: 9000          # VMID of the template built by template/build-template.sh
+    full_clone: false       # linked clones are fastest (needs LVM-thin, ZFS, Ceph, ...)
+    # storage: local-lvm    # full clones only
+    pool: ghrunners         # resource pool the token is confined to (create-pve-token.sh)
+    cores: 4
+    memory_mb: 8192
+    swap_mb: 0
+    # disk_size: 30G        # grow rootfs; needs a unit (K/M/G/T)
+    max_runners: 4
+
+  # - name: docker
+  #   labels: [self-hosted, linux, x64, docker]
+  #   node: pve1
+  #   template: 9001
+  #   cores: 8
+  #   memory_mb: 16384
+  #   max_runners: 2

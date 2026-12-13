@@ -1,0 +1,25 @@
+[Unit]
+Description=Ephemeral GitHub Actions runner (pve-gh-runners)
+Wants=network-online.target
+After=network-online.target
+# One job per container: whatever happens, power off afterwards so the
+# orchestrator can destroy the container.
+SuccessAction=poweroff
+FailureAction=poweroff
+
+[Service]
+Type=exec
+User=runner
+Group=runner
+WorkingDirectory=/opt/actions-runner
+ExecStart=/usr/local/sbin/ghr-bootstrap.sh
+Restart=no
+# Backstop in case a job hangs (the orchestrator also enforces max_lifetime).
+RuntimeMaxSec=7h
+KillMode=mixed
+TimeoutStopSec=30
+StandardOutput=journal+console
+StandardError=journal+console
+
+[Install]
+WantedBy=multi-user.target

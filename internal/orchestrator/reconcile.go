@@ -1,0 +1,320 @@
+package orchestrator
+
+import (
+	"context"
+	"strconv"
+	"strings"
+	"time"
+
+	"github.com/ephemeralrunners/pve-gh-runners/internal/github"
+	"github.com/ephemeralrunners/pve-gh-runners/internal/proxmox"
+)
+
+func (o *Orchestrator) reconcileLoop(ctx context.Context) {
+	defer o.wg.Done()
+	t := time.NewTicker(o.cfg.ReconcileInterval)
+	defer t.Stop()
+	for {
+		select {
+		case <-ctx.Done():
+			return
+		case <-t.C:
+		case <-o.reconcile:
+		}
+		o.reconcileOnce(ctx)
+	}
+}
+
+func (o *Orchestrator) pollLoop(ctx context.Context) {
+	defer o.wg.Done()
+	t := time.NewTicker(o.cfg.GitHub.PollInterval)
+	defer t.Stop()
+	for {
+		o.pollOnce(ctx)
+		select {
+		case <-ctx.Done():
+			return
+		case <-t.C:
+		}
+	}
+}
+
+// pollOnce feeds queued jobs from the polled repos into the backlog, and drops
+// backlog entries from those repos that are no longer queued (started elsewhere,
+// cancelled), since without webhooks nothing else tells us.
+func (o *Orchestrator) pollOnce(ctx context.Context) {
+	start := time.Now()
+	queued := map[int64]bool{}
+	polled := map[string]bool{}
+	for _, repo := range o.cfg.GitHub.PollRepos {
+		jobs, err := o.gh.QueuedJobs(ctx, repo)
+		if err != nil {
+			if ctx.Err() == nil {
+				o.log.Warn("polling queued jobs failed", "repo", repo, "err", err)
+			}
+			continue
+		}
+		polled[strings.ToLower(repo)] = true
+		for _, j := range jobs {
+			queued[j.ID] = true
+			o.JobQueued(j, repo)
+		}
+	}
+	o.mu.Lock()
+	defer o.mu.Unlock()
+	for id, b := range o.backlog {
+		if polled[strings.ToLower(b.Repo)] && !queued[id] && b.Added.Before(start) {
+			o.log.Info("job is no longer queued; dropping it", "job", id, "repo", b.Repo)
+			o.jobTakenLocked(id)
+		}
+	}
+}
+
+func parseDescription(desc string) map[string]string {
+	m := map[string]string{}
+	for _, line := range strings.Split(desc, "\n") {
+		if k, v, ok := strings.Cut(strings.TrimSpace(line), "="); ok {
+			m[k] = v
+		}
+	}
+	return m
+}
+
+type teardown struct {
+	in      *Instance
+	reason  string
+	state   State // state when selected; the teardown is dropped if it changed
+	failure bool  // counts as a failed attempt for the job
+	confirm bool  // only act if a live status query agrees (stopped / missing)
+}
+
+// reconcileOnce compares what Proxmox and GitHub report with what we know and
+// tears down finished, stuck, idle and orphaned runners.
+func (o *Orchestrator) reconcileOnce(ctx context.Context) {
+	guests, err := o.pve.ClusterGuests(ctx)
+	if err != nil {
+		if ctx.Err() == nil {
+			o.log.Warn("reconcile: listing guests failed", "err", err)
+		}
+		return
+	}
+	now := time.Now()
+
+	o.mu.Lock()
+	o.expireJITLocked()
+	known := map[string]bool{}
+	for _, in := range o.instances {
+		known[in.Hostname] = true
+	}
+	o.mu.Unlock()
+
+	// Ours: our hostname pattern, in our VMID range, and either carrying our tag
+	// or already known to us (the tag is set right after the clone).
+	ours := map[int]proxmox.Resource{}
+	for _, g := range guests {
+		if g.Type == "lxc" && g.Template == 0 && o.hostRe.MatchString(g.Name) && o.inRange(g.VMID) &&
+			(g.HasTag(o.cfg.Tag) || known[g.Name]) {
+			ours[g.VMID] = g
+		}
+	}
+
+	// Adopt containers we do not know about (e.g. state file lost).
+	o.mu.Lock()
+	var unknown []proxmox.Resource
+	for id, g := range ours {
+		if o.instances[id] == nil {
+			unknown = append(unknown, g)
+		}
+	}
+	o.mu.Unlock()
+	for _, g := range unknown {
+		in := &Instance{VMID: g.VMID, Node: g.Node, Hostname: g.Name, State: StateRunning, Adopted: true,
+			Created: now.Add(-time.Duration(g.Uptime) * time.Second), cloned: true}
+		if cfg, err := o.pve.LXCConfig(ctx, g.Node, g.VMID); err == nil {
+			meta := parseDescription(stringOf(cfg["description"]))
+			in.Profile = meta["profile"]
+			in.RunnerName = meta["runner_name"]
+			in.RunnerID, _ = strconv.ParseInt(meta["runner_id"], 10, 64)
+			in.JobID, _ = strconv.ParseInt(meta["job_id"], 10, 64)
+			in.JobRepo = meta["job_repo"]
+			if t, err := time.Parse(time.RFC3339, meta["created"]); err == nil {
+				in.Created = t
+			}
+		}
+		in.Fetched = in.Created
+		o.mu.Lock()
+		if o.instances[g.VMID] == nil {
+			o.instances[g.VMID] = in
+			if in.RunnerID != 0 {
+				o.registered[in.RunnerID] = in.Created
+			}
+			o.log.Info("adopted existing runner container", "vmid", g.VMID, "runner", in.RunnerName, "status", g.Status)
+		}
+		o.mu.Unlock()
+	}
+
+	var kill []teardown
+	var idle []*Instance
+	o.mu.Lock()
+	for id, in := range o.instances {
+		if in.State == StateProvisioning || in.State == StateDraining {
+			continue
+		}
+		g, exists := ours[id]
+		if exists && g.Name == in.Hostname {
+			in.cloned = true // e.g. restored from a state file written mid-clone
+		}
+		// /cluster/resources lags; right after a start it may still say stopped/missing.
+		fresh := !in.Started.IsZero() && now.Sub(in.Started) < o.startGrace
+		switch {
+		case !exists && !fresh:
+			kill = append(kill, teardown{in, "container disappeared", in.State, false, true})
+		case exists && g.Status == "stopped" && !fresh:
+			reason := "container stopped (job finished or runner exited)"
+			if in.State == StateBooting {
+				reason = "container stopped before fetching its JIT config"
+			}
+			kill = append(kill, teardown{in, reason, in.State, in.State == StateBooting, true})
+		case now.Sub(in.Created) > o.cfg.MaxLifetime:
+			kill = append(kill, teardown{in, "max lifetime exceeded", in.State, false, false})
+		case in.State == StateBooting && now.Sub(in.Created) > o.cfg.BootTimeout:
+			kill = append(kill, teardown{in, "container did not fetch its JIT config in time", in.State, true, false})
+		case in.State == StateRunning && !in.Busy && now.Sub(in.Fetched) > o.cfg.IdleTimeout:
+			idle = append(idle, in)
+		}
+	}
+	o.mu.Unlock()
+
+	// Idle runners: ask GitHub whether they are busy before removing them.
+	for _, in := range idle {
+		if in.RunnerID == 0 {
+			kill = append(kill, teardown{in, "idle and unknown runner id", StateRunning, false, false})
+			continue
+		}
+		r, err := o.gh.GetRunner(ctx, in.RunnerID)
+		switch {
+		case github.IsStatus(err, 404):
+			kill = append(kill, teardown{in, "runner no longer registered", StateRunning, false, false})
+		case err != nil:
+			o.log.Warn("reconcile: get runner failed", "runner", in.RunnerName, "err", err)
+		case r.Busy:
+			o.mu.Lock()
+			in.Busy = true
+			o.mu.Unlock()
+		default:
+			// Deleting first means GitHub cannot assign it a job while we stop it;
+			// if it just became busy the delete fails and we leave it alone.
+			if err := o.gh.DeleteRunner(ctx, in.RunnerID); err != nil {
+				o.log.Info("idle runner could not be deregistered, leaving it", "runner", in.RunnerName, "err", err)
+				continue
+			}
+			o.mu.Lock()
+			delete(o.registered, in.RunnerID)
+			in.RunnerID = 0
+			o.mu.Unlock()
+			kill = append(kill, teardown{in, "idle timeout", StateRunning, false, false})
+		}
+	}
+
+	for _, k := range kill {
+		if k.confirm && !o.confirmGone(ctx, k.in) {
+			continue
+		}
+		o.mu.Lock()
+		if k.in.State != k.state {
+			o.mu.Unlock() // it moved on (e.g. fetched its config) since we looked
+			continue
+		}
+		// If the job it was made for never started, it needs another runner.
+		o.requeueLocked(k.in, k.reason, k.failure)
+		o.mu.Unlock()
+		o.destroy(ctx, k.in, k.reason)
+	}
+
+	o.sweepGitHubRunners(ctx)
+}
+
+func stringOf(v any) string {
+	s, _ := v.(string)
+	return s
+}
+
+// confirmGone double-checks with a live status query that a container is
+// really stopped or gone (or no longer ours), as /cluster/resources may lag.
+func (o *Orchestrator) confirmGone(ctx context.Context, in *Instance) bool {
+	o.mu.Lock()
+	node, vmid, host := in.Node, in.VMID, in.Hostname
+	o.mu.Unlock()
+	if node == "" || vmid == 0 {
+		return true
+	}
+	st, err := o.pve.LXCStatusCurrent(ctx, node, vmid)
+	switch {
+	case proxmox.IsNotFound(err):
+		return true
+	case err != nil:
+		o.log.Warn("reconcile: live status check failed", "vmid", vmid, "err", err)
+		return false
+	case st.Name != host:
+		return true // the VMID belongs to some other guest now
+	default:
+		return st.Status == "stopped"
+	}
+}
+
+// sweepGitHubRunners removes runner registrations we created that no container
+// uses any more (e.g. the container was destroyed while the runner was busy, or
+// the daemon crashed after registering). Runners we did not register are never
+// touched.
+func (o *Orchestrator) sweepGitHubRunners(ctx context.Context) {
+	o.mu.Lock()
+	n := len(o.registered)
+	o.mu.Unlock()
+	if n == 0 {
+		return
+	}
+	runners, err := o.gh.ListRunners(ctx)
+	if err != nil {
+		if ctx.Err() == nil {
+			o.log.Warn("reconcile: listing GitHub runners failed", "err", err)
+		}
+		return
+	}
+	listed := map[int64]github.Runner{}
+	for _, r := range runners {
+		listed[r.ID] = r
+	}
+	o.mu.Lock()
+	inUse := map[int64]bool{}
+	for _, in := range o.instances {
+		if in.RunnerID != 0 {
+			inUse[in.RunnerID] = true
+		}
+	}
+	for in := range o.pending {
+		inUse[in.RunnerID] = true
+	}
+	var stale []github.Runner
+	for id, since := range o.registered {
+		r, ok := listed[id]
+		switch {
+		case !ok:
+			if time.Since(since) > time.Minute {
+				delete(o.registered, id) // gone from GitHub (JIT runners remove themselves)
+			}
+		case !inUse[id] && r.Status == "offline" && !r.Busy && time.Since(since) > 2*time.Minute:
+			stale = append(stale, r)
+		}
+	}
+	o.mu.Unlock()
+	for _, r := range stale {
+		if err := o.gh.DeleteRunner(ctx, r.ID); err != nil {
+			o.log.Warn("could not delete orphaned GitHub runner", "runner", r.Name, "err", err)
+			continue
+		}
+		o.log.Info("deleted orphaned GitHub runner", "runner", r.Name)
+		o.mu.Lock()
+		delete(o.registered, r.ID)
+		o.mu.Unlock()
+	}
+}
