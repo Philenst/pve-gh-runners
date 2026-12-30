@@ -10,6 +10,7 @@ import (
 	"net/http"
 	"os"
 	"os/signal"
+	"slices"
 	"syscall"
 	"time"
 
@@ -56,12 +57,17 @@ func run(cfgPath string, check bool, log *slog.Logger) error {
 	if err != nil {
 		return err
 	}
-	gh, err := github.New(github.Options{
-		APIURL: cfg.GitHub.APIURL, Org: cfg.GitHub.Org, Repo: cfg.GitHub.Repo, User: cfg.GitHub.User, Token: cfg.GitHub.Token,
-		AppID: cfg.GitHub.AppID, InstallationID: cfg.GitHub.InstallationID, PrivateKeyFile: cfg.GitHub.PrivateKeyFile,
-	})
-	if err != nil {
-		return err
+	var gh []*github.Client
+	for i := range cfg.GitHub.Accounts {
+		a := &cfg.GitHub.Accounts[i]
+		c, err := github.New(github.Options{
+			APIURL: a.APIURL, Org: a.Org, Repo: a.Repo, User: a.User, Token: a.Token,
+			AppID: a.AppID, InstallationID: a.InstallationID, PrivateKeyFile: a.PrivateKeyFile,
+		})
+		if err != nil {
+			return fmt.Errorf("github %s: %w", a.Name(), err)
+		}
+		gh = append(gh, c)
 	}
 
 	ctx, stop := signal.NotifyContext(context.Background(), syscall.SIGINT, syscall.SIGTERM)
@@ -80,7 +86,7 @@ func run(cfgPath string, check bool, log *slog.Logger) error {
 	if *cfg.StatusListen != "" {
 		servers = append(servers, orchestrator.NewServer(*cfg.StatusListen, o.StatusHandler()))
 	}
-	if cfg.GitHub.WebhookSecret != "" {
+	if slices.ContainsFunc(cfg.GitHub.Accounts, func(a config.GitHubAccount) bool { return a.WebhookSecret != "" }) {
 		servers = append(servers, orchestrator.NewServer(cfg.WebhookListen, o.WebhookHandler()))
 	}
 	errc := make(chan error, len(servers))
@@ -112,7 +118,7 @@ func run(cfgPath string, check bool, log *slog.Logger) error {
 }
 
 // preflight checks credentials and that every profile's template exists.
-func preflight(ctx context.Context, cfg *config.Config, pve *proxmox.Client, gh *github.Client, log *slog.Logger) error {
+func preflight(ctx context.Context, cfg *config.Config, pve *proxmox.Client, gh []*github.Client, log *slog.Logger) error {
 	guests, err := pve.ClusterGuests(ctx)
 	if err != nil {
 		return fmt.Errorf("proxmox: %w", err)
@@ -148,16 +154,19 @@ func preflight(ctx context.Context, cfg *config.Config, pve *proxmox.Client, gh 
 			log.Warn("on Proxmox < 8.3 the interfaces API only works when proxmox.url points at the node running the runner containers", "version", v)
 		}
 	}
-	if err := gh.CheckAccess(ctx); err != nil {
-		return fmt.Errorf("github: credentials check failed (check token permissions): %w", err)
-	}
-	if cfg.GitHub.PollAllRepos {
-		repos, err := gh.ListRepos(ctx, cfg.GitHub.AllowPublicRepos)
-		if err != nil {
-			return fmt.Errorf("github: cannot list repositories to poll: %w", err)
+	for i, c := range gh {
+		a := &cfg.GitHub.Accounts[i]
+		if err := c.CheckAccess(ctx); err != nil {
+			return fmt.Errorf("github %s: credentials check failed (check token permissions): %w", a.Name(), err)
 		}
-		log.Info("polling all repositories", "count", len(repos))
+		if a.PollAllRepos {
+			repos, err := c.ListRepos(ctx, a.AllowPublicRepos)
+			if err != nil {
+				return fmt.Errorf("github %s: cannot list repositories to poll: %w", a.Name(), err)
+			}
+			log.Info("polling all repositories", "account", a.Name(), "count", len(repos))
+		}
 	}
-	log.Info("preflight OK", "profiles", len(cfg.Profiles), "guests_visible", len(guests))
+	log.Info("preflight OK", "profiles", len(cfg.Profiles), "accounts", len(gh), "guests_visible", len(guests))
 	return nil
 }

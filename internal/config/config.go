@@ -5,6 +5,7 @@ import (
 	"errors"
 	"fmt"
 	"os"
+	"reflect"
 	"regexp"
 	"strings"
 	"time"
@@ -65,8 +66,24 @@ type ProxmoxConfig struct {
 	VMIDMax int `yaml:"vmid_max"`
 }
 
+// GitHubConfig holds one or more GitHub accounts. The single-account form puts
+// the account's fields directly under github:; the multi-account form lists
+// them under github.accounts. After Load, Accounts always holds every account
+// and the inline account is empty.
+//
+// api_url (default https://api.github.com) is the inline account's field; in
+// the multi-account form it is the default for every account.
 type GitHubConfig struct {
-	APIURL string `yaml:"api_url"` // default https://api.github.com
+	// PollInterval is shared by all accounts.
+	PollInterval time.Duration `yaml:"poll_interval"`
+
+	GitHubAccount `yaml:",inline"`
+	Accounts      []GitHubAccount `yaml:"accounts"`
+}
+
+// GitHubAccount is one org, repository or personal account runners serve.
+type GitHubAccount struct {
+	APIURL string `yaml:"api_url"`
 	// Exactly one of Org / Repo / User.
 	Org  string `yaml:"org"`
 	Repo string `yaml:"repo"` // owner/name
@@ -93,12 +110,62 @@ type GitHubConfig struct {
 	PollAllRepos bool `yaml:"poll_all_repos"`
 	// AllowPublicRepos lets jobs from public repositories use these runners
 	// (anyone can open a pull request there). Off by default.
-	AllowPublicRepos bool          `yaml:"allow_public_repos"`
-	PollInterval     time.Duration `yaml:"poll_interval"`
+	AllowPublicRepos bool `yaml:"allow_public_repos"`
+
+	// RunnerGroupID (org accounts only) puts this org's runners in that runner
+	// group, overriding the profiles' runner_group_id. Group IDs belong to one
+	// org, so with several org accounts set it here instead of on profiles.
+	RunnerGroupID int64 `yaml:"runner_group_id"`
 }
 
-// Polling reports whether any polling is configured.
-func (g *GitHubConfig) Polling() bool { return len(g.PollRepos) > 0 || g.PollAllRepos }
+// Polling reports whether this account polls for jobs.
+func (a *GitHubAccount) Polling() bool { return len(a.PollRepos) > 0 || a.PollAllRepos }
+
+// Name identifies the account in logs and errors: "org osudirect",
+// "user alice" or "repo owner/name".
+func (a *GitHubAccount) Name() string {
+	switch {
+	case a.Org != "":
+		return "org " + a.Org
+	case a.Repo != "":
+		return "repo " + a.Repo
+	default:
+		return "user " + a.User
+	}
+}
+
+// Owner is the account login that owns the covered repositories.
+func (a *GitHubAccount) Owner() string {
+	switch {
+	case a.Org != "":
+		return a.Org
+	case a.Repo != "":
+		owner, _, _ := strings.Cut(a.Repo, "/")
+		return owner
+	default:
+		return a.User
+	}
+}
+
+// Polling reports whether any account polls for jobs.
+func (g *GitHubConfig) Polling() bool {
+	for i := range g.Accounts {
+		if g.Accounts[i].Polling() {
+			return true
+		}
+	}
+	return false
+}
+
+// HasOrg reports whether any account is an organization.
+func (g *GitHubConfig) HasOrg() bool {
+	for i := range g.Accounts {
+		if g.Accounts[i].Org != "" {
+			return true
+		}
+	}
+	return false
+}
 
 type Profile struct {
 	Name string `yaml:"name"`
@@ -212,7 +279,6 @@ func (c *Config) finish() error {
 	if c.GitHub.APIURL == "" {
 		c.GitHub.APIURL = "https://api.github.com"
 	}
-	c.GitHub.APIURL = strings.TrimRight(c.GitHub.APIURL, "/")
 	c.Proxmox.URL = strings.TrimRight(c.Proxmox.URL, "/")
 
 	if !nameRe.MatchString(c.NamePrefix) {
@@ -229,12 +295,6 @@ func (c *Config) finish() error {
 	if c.Proxmox.TokenSecret, err = readSecret(c.Proxmox.TokenSecret, c.Proxmox.TokenSecretFile, "proxmox.token_secret"); err != nil {
 		errs = append(errs, err)
 	}
-	if c.GitHub.Token, err = readSecret(c.GitHub.Token, c.GitHub.TokenFile, "github.token"); err != nil {
-		errs = append(errs, err)
-	}
-	if c.GitHub.WebhookSecret, err = readSecret(c.GitHub.WebhookSecret, c.GitHub.WebhookSecretFile, "github.webhook_secret"); err != nil {
-		errs = append(errs, err)
-	}
 
 	if c.Proxmox.URL == "" || c.Proxmox.TokenID == "" || c.Proxmox.TokenSecret == "" {
 		bad("proxmox.url, proxmox.token_id and proxmox.token_secret are required")
@@ -246,38 +306,12 @@ func (c *Config) finish() error {
 		bad("proxmox.vmid_min/vmid_max: set both, with 100 <= min <= max")
 	}
 
-	g := &c.GitHub
-	n := 0
-	for _, v := range []string{g.Org, g.Repo, g.User} {
-		if v != "" {
-			n++
-		}
-	}
-	if n != 1 {
-		bad("set exactly one of github.org, github.repo or github.user")
-	}
-	if g.PollAllRepos && g.Repo != "" {
-		bad("github.poll_all_repos is for org or user mode; with repo mode use poll_repos")
-	}
-	if g.Repo != "" && !repoRe.MatchString(g.Repo) {
-		bad("github.repo must be owner/name")
-	}
-	appAuth := g.AppID != "" || g.InstallationID != 0 || g.PrivateKeyFile != ""
-	if appAuth && g.Token != "" {
-		bad("github: use either token or app auth, not both")
-	}
-	if appAuth && (g.AppID == "" || g.InstallationID == 0 || g.PrivateKeyFile == "") {
-		bad("github app auth needs app_id, installation_id and private_key_file")
-	}
-	if !appAuth && g.Token == "" {
-		bad("github: token or app credentials are required")
-	}
-	if g.WebhookSecret == "" && !g.Polling() {
-		bad("github: configure webhook_secret and/or poll_repos / poll_all_repos, otherwise no jobs will be seen")
-	}
-	for _, r := range g.PollRepos {
-		if !repoRe.MatchString(r) {
-			bad("github.poll_repos entry %q must be owner/name", r)
+	errs = append(errs, c.GitHub.finish()...)
+	hasOrg := c.GitHub.HasOrg()
+	orgs := 0
+	for _, a := range c.GitHub.Accounts {
+		if a.Org != "" {
+			orgs++
 		}
 	}
 
@@ -321,10 +355,13 @@ func (c *Config) finish() error {
 		if p.WorkFolder == "" {
 			p.WorkFolder = "/home/runner/work"
 		}
-		if g.Org == "" && p.RunnerGroupID != 0 {
-			bad("profile %q: runner_group_id is only valid with github.org", p.Name)
+		if !hasOrg && p.RunnerGroupID != 0 {
+			bad("profile %q: runner_group_id is only valid with an org account (it applies to org runners only)", p.Name)
 		}
-		if g.Org != "" && p.RunnerGroupID == 0 {
+		if orgs > 1 && p.RunnerGroupID != 0 {
+			bad("profile %q: runner group IDs belong to one org; with several org accounts set runner_group_id on each account instead", p.Name)
+		}
+		if hasOrg && p.RunnerGroupID == 0 {
 			p.RunnerGroupID = 1
 		}
 	}
@@ -354,4 +391,120 @@ func (p *Profile) Matches(jobLabels []string) bool {
 		}
 	}
 	return true
+}
+
+// finish moves the single-account form into Accounts, reads secrets and
+// validates every account.
+func (g *GitHubConfig) finish() []error {
+	var errs []error
+	bad := func(f string, a ...any) { errs = append(errs, fmt.Errorf(f, a...)) }
+	inline := g.GitHubAccount
+	if len(g.Accounts) == 0 {
+		g.Accounts = []GitHubAccount{inline}
+	} else {
+		// Shared settings allowed next to accounts: api_url, poll_interval and a
+		// webhook secret (a GitHub App's single webhook serves all its installations).
+		shared := GitHubAccount{APIURL: inline.APIURL, WebhookSecret: inline.WebhookSecret, WebhookSecretFile: inline.WebhookSecretFile}
+		if !reflect.DeepEqual(inline, shared) {
+			bad("github: with github.accounts, set org/repo/user, credentials and polling options inside each account (only api_url, poll_interval and webhook_secret may be shared)")
+		}
+		secret, err := readSecret(inline.WebhookSecret, inline.WebhookSecretFile, "github.webhook_secret")
+		if err != nil {
+			errs = append(errs, err)
+		}
+		for i := range g.Accounts {
+			a := &g.Accounts[i]
+			if a.APIURL == "" {
+				a.APIURL = inline.APIURL
+			}
+			if a.WebhookSecret == "" && a.WebhookSecretFile == "" {
+				a.WebhookSecret = secret
+			}
+		}
+	}
+	g.GitHubAccount = GitHubAccount{}
+
+	owners := map[string]string{} // lowercased org/user -> account name
+	repos := map[string]bool{}    // lowercased repo accounts
+	for i := range g.Accounts {
+		a := &g.Accounts[i]
+		where := "github"
+		if len(g.Accounts) > 1 {
+			where = fmt.Sprintf("github.accounts[%d]", i)
+		}
+		a.APIURL = strings.TrimRight(a.APIURL, "/")
+		var err error
+		if a.Token, err = readSecret(a.Token, a.TokenFile, where+".token"); err != nil {
+			errs = append(errs, err)
+		}
+		if a.WebhookSecret, err = readSecret(a.WebhookSecret, a.WebhookSecretFile, where+".webhook_secret"); err != nil {
+			errs = append(errs, err)
+		}
+		a.TokenFile, a.WebhookSecretFile = "", ""
+
+		n := 0
+		for _, v := range []string{a.Org, a.Repo, a.User} {
+			if v != "" {
+				n++
+			}
+		}
+		if n != 1 {
+			bad("%s: set exactly one of org, repo or user", where)
+			continue
+		}
+		if a.RunnerGroupID != 0 && a.Org == "" {
+			bad("%s: runner_group_id is only valid for an org account", where)
+		}
+		if a.PollAllRepos && a.Repo != "" {
+			bad("%s: poll_all_repos is for org or user accounts; for a repo use poll_repos", where)
+		}
+		if a.Repo != "" && !repoRe.MatchString(a.Repo) {
+			bad("%s: repo must be owner/name", where)
+		}
+		appAuth := a.AppID != "" || a.InstallationID != 0 || a.PrivateKeyFile != ""
+		if appAuth && a.Token != "" {
+			bad("%s: use either token or app auth, not both", where)
+		}
+		if appAuth && (a.AppID == "" || a.InstallationID == 0 || a.PrivateKeyFile == "") {
+			bad("%s: app auth needs app_id, installation_id and private_key_file", where)
+		}
+		if !appAuth && a.Token == "" {
+			bad("%s: token or app credentials are required", where)
+		}
+		if a.WebhookSecret == "" && !a.Polling() {
+			bad("%s: configure webhook_secret and/or poll_repos / poll_all_repos, otherwise no jobs will be seen", where)
+		}
+		for _, r := range a.PollRepos {
+			switch {
+			case !repoRe.MatchString(r):
+				bad("%s.poll_repos entry %q must be owner/name", where, r)
+			case a.Repo != "" && !strings.EqualFold(r, a.Repo):
+				bad("%s.poll_repos entry %q: a repo account can only poll its own repo", where, r)
+			case a.Repo == "" && !strings.EqualFold(strings.SplitN(r, "/", 2)[0], a.Owner()):
+				bad("%s.poll_repos entry %q is not owned by %s", where, r, a.Owner())
+			}
+		}
+		// Each repository must belong to exactly one account, so that every job
+		// is registered with the right credentials.
+		if a.Repo != "" {
+			key := strings.ToLower(a.Repo)
+			if repos[key] {
+				bad("%s: repo %s is configured twice", where, a.Repo)
+			}
+			repos[key] = true
+			continue
+		}
+		key := strings.ToLower(a.Owner())
+		if prev, ok := owners[key]; ok {
+			bad("%s: %s is already covered by %s", where, a.Name(), prev)
+		}
+		owners[key] = a.Name()
+	}
+	for r := range repos {
+		owner, _, _ := strings.Cut(r, "/")
+		if prev, ok := owners[owner]; ok {
+			bad("github: repo account %s is already covered by %s; remove one of them", r, prev)
+		}
+	}
+	return errs
 }

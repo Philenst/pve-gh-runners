@@ -44,14 +44,32 @@ func (o *Orchestrator) pollLoop(ctx context.Context) {
 // cancelled), since without webhooks nothing else tells us.
 func (o *Orchestrator) pollOnce(ctx context.Context) {
 	start := time.Now()
-	queued := map[int64]bool{}
+	queued := map[jobKey]bool{}
 	polled := map[string]bool{}
-	repos := append([]string(nil), o.cfg.GitHub.PollRepos...)
-	if o.cfg.GitHub.PollAllRepos {
-		all, err := o.gh.ListRepos(ctx, o.cfg.GitHub.AllowPublicRepos)
+	for _, a := range o.accounts {
+		if a.cfg.Polling() && ctx.Err() == nil {
+			o.pollAccount(ctx, a, queued, polled)
+		}
+	}
+	o.mu.Lock()
+	defer o.mu.Unlock()
+	for id, b := range o.backlog {
+		if polled[strings.ToLower(b.Repo)] && !queued[id] && b.Added.Before(start) {
+			o.log.Info("job is no longer queued; dropping it", "job", b.ID, "repo", b.Repo)
+			o.jobTakenLocked(id)
+		}
+	}
+}
+
+// pollAccount polls one account's repositories, recording the queued jobs it
+// saw and the repos it polled successfully.
+func (o *Orchestrator) pollAccount(ctx context.Context, a *account, queued map[jobKey]bool, polled map[string]bool) {
+	repos := append([]string(nil), a.cfg.PollRepos...)
+	if a.cfg.PollAllRepos {
+		all, err := a.gh.ListRepos(ctx, a.cfg.AllowPublicRepos)
 		if err != nil {
 			if ctx.Err() == nil {
-				o.log.Warn("listing repositories to poll failed", "err", err)
+				o.log.Warn("listing repositories to poll failed", "account", a.cfg.Name(), "err", err)
 			}
 		}
 		seen := map[string]bool{}
@@ -67,8 +85,8 @@ func (o *Orchestrator) pollOnce(ctx context.Context) {
 	for _, repo := range repos {
 		// Listed poll_repos are not filtered by ListRepos: apply the same
 		// public-repository rule as the webhook path.
-		if !o.cfg.GitHub.AllowPublicRepos {
-			private, err := o.repoPrivate(ctx, repo)
+		if !a.cfg.AllowPublicRepos {
+			private, err := o.repoPrivate(ctx, a, repo)
 			if err != nil {
 				if ctx.Err() == nil {
 					o.log.Warn("checking repository visibility failed; not polling it", "repo", repo, "err", err)
@@ -80,7 +98,7 @@ func (o *Orchestrator) pollOnce(ctx context.Context) {
 				continue
 			}
 		}
-		jobs, err := o.gh.QueuedJobs(ctx, repo)
+		jobs, err := a.gh.QueuedJobs(ctx, repo)
 		if err != nil {
 			if ctx.Err() == nil {
 				o.log.Warn("polling queued jobs failed", "repo", repo, "err", err)
@@ -89,16 +107,8 @@ func (o *Orchestrator) pollOnce(ctx context.Context) {
 		}
 		polled[strings.ToLower(repo)] = true
 		for _, j := range jobs {
-			queued[j.ID] = true
+			queued[keyOf(repo, j.ID)] = true
 			o.JobQueued(j, repo)
-		}
-	}
-	o.mu.Lock()
-	defer o.mu.Unlock()
-	for id, b := range o.backlog {
-		if polled[strings.ToLower(b.Repo)] && !queued[id] && b.Added.Before(start) {
-			o.log.Info("job is no longer queued; dropping it", "job", id, "repo", b.Repo)
-			o.jobTakenLocked(id)
 		}
 	}
 }
@@ -176,14 +186,14 @@ func (o *Orchestrator) reconcileOnce(ctx context.Context) {
 			}
 		}
 		in.Fetched = in.Created
-		if in.Scope == "" {
-			in.Scope = o.gh.ScopeFor(in.JobRepo)
+		if a := o.accountForRepo(in.JobRepo); in.Scope == "" && a != nil {
+			in.Scope = a.gh.ScopeFor(in.JobRepo)
 		}
 		o.mu.Lock()
 		if o.instances[g.VMID] == nil {
 			o.instances[g.VMID] = in
 			if in.RunnerID != 0 {
-				o.registered[in.RunnerID] = registration{Since: in.Created, Scope: in.Scope}
+				o.registerLocked(in.Scope, in.RunnerID, in.Created)
 			}
 			o.log.Info("adopted existing runner container", "vmid", g.VMID, "runner", in.RunnerName, "status", g.Status)
 		}
@@ -228,7 +238,12 @@ func (o *Orchestrator) reconcileOnce(ctx context.Context) {
 			kill = append(kill, teardown{in, "idle and unknown runner id", StateRunning, false, false})
 			continue
 		}
-		r, err := o.gh.GetRunner(ctx, in.Scope, in.RunnerID)
+		acct := o.accountForScope(in.Scope)
+		if acct == nil {
+			kill = append(kill, teardown{in, "idle, and no configured GitHub account manages its runner", StateRunning, false, false})
+			continue
+		}
+		r, err := acct.gh.GetRunner(ctx, in.Scope, in.RunnerID)
 		switch {
 		case github.IsStatus(err, 404):
 			kill = append(kill, teardown{in, "runner no longer registered", StateRunning, false, false})
@@ -241,12 +256,12 @@ func (o *Orchestrator) reconcileOnce(ctx context.Context) {
 		default:
 			// Deleting first means GitHub cannot assign it a job while we stop it;
 			// if it just became busy the delete fails and we leave it alone.
-			if err := o.gh.DeleteRunner(ctx, in.Scope, in.RunnerID); err != nil {
+			if err := acct.gh.DeleteRunner(ctx, in.Scope, in.RunnerID); err != nil {
 				o.log.Info("idle runner could not be deregistered, leaving it", "runner", in.RunnerName, "err", err)
 				continue
 			}
 			o.mu.Lock()
-			delete(o.registered, in.RunnerID)
+			delete(o.registered, runnerKeyOf(in.Scope, in.RunnerID))
 			in.RunnerID = 0
 			o.mu.Unlock()
 			kill = append(kill, teardown{in, "idle timeout", StateRunning, false, false})
@@ -319,7 +334,21 @@ func (o *Orchestrator) sweepGitHubRunners(ctx context.Context) {
 }
 
 func (o *Orchestrator) sweepScope(ctx context.Context, scope github.Scope) {
-	runners, err := o.gh.ListRunners(ctx, scope)
+	acct := o.accountForScope(scope)
+	if acct == nil {
+		// Its account was removed from the config: we can no longer manage
+		// these registrations, so stop tracking them.
+		o.mu.Lock()
+		for k, reg := range o.registered {
+			if reg.Scope == scope {
+				delete(o.registered, k)
+			}
+		}
+		o.mu.Unlock()
+		o.log.Warn("forgetting GitHub runners in a scope no configured account manages", "scope", scope)
+		return
+	}
+	runners, err := acct.gh.ListRunners(ctx, scope)
 	if github.IsStatus(err, 404) {
 		runners, err = nil, nil // repo deleted or app uninstalled: nothing left to clean
 	}
@@ -334,45 +363,47 @@ func (o *Orchestrator) sweepScope(ctx context.Context, scope github.Scope) {
 		listed[r.ID] = r
 	}
 	o.mu.Lock()
-	inUse := map[int64]bool{}
+	inUse := map[int64]bool{} // runner IDs in this scope that a container uses
 	for _, in := range o.instances {
-		if in.RunnerID != 0 {
+		if in.RunnerID != 0 && in.Scope == scope {
 			inUse[in.RunnerID] = true
 		}
 	}
 	for in := range o.pending {
-		inUse[in.RunnerID] = true
+		if in.Scope == scope {
+			inUse[in.RunnerID] = true
+		}
 	}
 	var stale []github.Runner
-	for id, reg := range o.registered {
+	for k, reg := range o.registered {
 		if reg.Scope != scope {
 			continue
 		}
-		r, ok := listed[id]
+		r, ok := listed[reg.ID]
 		switch {
 		case !ok:
 			if time.Since(reg.Since) > time.Minute {
-				delete(o.registered, id) // gone from GitHub (JIT runners remove themselves)
+				delete(o.registered, k) // gone from GitHub (JIT runners remove themselves)
 			}
-		case !inUse[id] && r.Status == "offline" && !r.Busy && time.Since(reg.Since) > 2*time.Minute:
+		case !inUse[reg.ID] && r.Status == "offline" && !r.Busy && time.Since(reg.Since) > 2*time.Minute:
 			stale = append(stale, r)
 		}
 	}
 	o.mu.Unlock()
 	for _, r := range stale {
-		if err := o.gh.DeleteRunner(ctx, scope, r.ID); err != nil {
+		if err := acct.gh.DeleteRunner(ctx, scope, r.ID); err != nil {
 			o.log.Warn("could not delete orphaned GitHub runner", "runner", r.Name, "err", err)
 			continue
 		}
 		o.log.Info("deleted orphaned GitHub runner", "runner", r.Name, "scope", scope)
 		o.mu.Lock()
-		delete(o.registered, r.ID)
+		delete(o.registered, runnerKeyOf(scope, r.ID))
 		o.mu.Unlock()
 	}
 }
 
 // repoPrivate caches repository visibility for an hour.
-func (o *Orchestrator) repoPrivate(ctx context.Context, repo string) (bool, error) {
+func (o *Orchestrator) repoPrivate(ctx context.Context, a *account, repo string) (bool, error) {
 	key := strings.ToLower(repo)
 	o.mu.Lock()
 	v, ok := o.visibility[key]
@@ -380,7 +411,7 @@ func (o *Orchestrator) repoPrivate(ctx context.Context, repo string) (bool, erro
 	if ok && time.Since(v.at) < time.Hour {
 		return v.private, nil
 	}
-	private, err := o.gh.RepoPrivate(ctx, repo)
+	private, err := a.gh.RepoPrivate(ctx, repo)
 	if err != nil {
 		return false, err
 	}

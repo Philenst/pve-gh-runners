@@ -25,6 +25,17 @@ type savedInstance struct {
 }
 
 type savedState struct {
+	Version    int                        `json:"version"`
+	Instances  []savedInstance            `json:"instances"`
+	Backlog    []*backlogJob              `json:"backlog"`
+	Spawned    []*backlogJob              `json:"spawned"`
+	Done       map[jobKey]time.Time       `json:"done"`
+	Registered map[runnerKey]registration `json:"registered"`
+}
+
+// savedStateV2 is the previous format: jobs and runners keyed by ID alone
+// (it only ever served one account).
+type savedStateV2 struct {
 	Version    int                    `json:"version"`
 	Instances  []savedInstance        `json:"instances"`
 	Backlog    []*backlogJob          `json:"backlog"`
@@ -33,17 +44,52 @@ type savedState struct {
 	Registered map[int64]registration `json:"registered"`
 }
 
+// migrateV2 converts a version 2 state to version 3.
+func migrateV2(old savedStateV2) savedState {
+	s := savedState{Version: 3, Instances: old.Instances, Backlog: old.Backlog, Spawned: old.Spawned,
+		Done: map[jobKey]time.Time{}, Registered: map[runnerKey]registration{}}
+	// The backlog and spawned entries know each job's repository.
+	repoOf := map[int64]string{}
+	for _, b := range append(append([]*backlogJob(nil), old.Backlog...), old.Spawned...) {
+		repoOf[b.ID] = b.Repo
+	}
+	// Version 2 swapped JobID between runners without JobRepo: realign.
+	for i := range s.Instances {
+		in := &s.Instances[i]
+		if r, ok := repoOf[in.JobID]; ok && in.JobID != 0 {
+			in.JobRepo = r
+		}
+	}
+	// Taken jobs: keep them taken under every repository they may be known by,
+	// or a runner that finishes later would requeue its finished job.
+	for id, t := range old.Done {
+		if r, ok := repoOf[id]; ok {
+			s.Done[keyOf(r, id)] = t
+		}
+		for _, in := range s.Instances {
+			if in.JobID == id {
+				s.Done[keyOf(in.JobRepo, id)] = t
+			}
+		}
+	}
+	for id, r := range old.Registered {
+		r.ID = id
+		s.Registered[runnerKeyOf(r.Scope, id)] = r
+	}
+	return s
+}
+
 func (o *Orchestrator) snapshot() ([]byte, error) {
 	o.mu.Lock()
 	defer o.mu.Unlock()
-	s := savedState{Version: 2, Done: o.done, Registered: o.registered}
+	s := savedState{Version: 3, Done: o.done, Registered: o.registered}
 	for _, in := range o.instances {
 		s.Instances = append(s.Instances, savedInstance{Instance: *in, Hostname: in.Hostname, JIT: in.jit,
 			FetchIP: in.fetchIP, Cloned: in.cloned, JobAttempt: in.jobAttempt})
 	}
 	// Jobs whose provisioning has not got a VMID yet would otherwise be lost.
 	for in := range o.pending {
-		if b := o.spawned[in.JobID]; b != nil {
+		if b := o.spawned[in.jobKey()]; b != nil {
 			c := *b
 			c.SpawnedAt = time.Time{}
 			s.Backlog = append(s.Backlog, &c)
@@ -116,11 +162,26 @@ func (o *Orchestrator) loadState() {
 		return
 	}
 	var s savedState
-	if err := json.Unmarshal(raw, &s); err != nil {
+	var ver struct {
+		Version int `json:"version"`
+	}
+	err = json.Unmarshal(raw, &ver)
+	switch {
+	case err != nil:
+	case ver.Version == 2:
+		var old savedStateV2
+		if err = json.Unmarshal(raw, &old); err == nil {
+			s = migrateV2(old)
+			o.log.Info("migrated state file from version 2", "path", path)
+		}
+	default:
+		err = json.Unmarshal(raw, &s)
+	}
+	if err != nil {
 		o.log.Error("corrupt state file; starting empty", "path", path, "err", err)
 		return
 	}
-	if s.Version != 2 {
+	if s.Version != 3 {
 		o.log.Warn("state file from an older version; starting empty (existing containers are adopted)", "path", path)
 		return
 	}
@@ -151,23 +212,23 @@ func (o *Orchestrator) loadState() {
 		o.instances[in.VMID] = in
 	}
 	for _, b := range s.Backlog {
-		o.backlog[b.ID] = b
+		o.backlog[b.key()] = b
 	}
-	for id, t := range s.Done {
-		o.done[id] = t
+	for k, t := range s.Done {
+		o.done[k] = t
 	}
-	for id, r := range s.Registered {
-		o.registered[id] = r
+	for k, r := range s.Registered {
+		o.registered[k] = r
 	}
 	for _, b := range s.Spawned {
-		if _, dup := o.backlog[b.ID]; dup {
+		if _, dup := o.backlog[b.key()]; dup {
 			continue
 		}
-		if o.hasRunnerForLocked(b.ID) {
-			o.spawned[b.ID] = b
+		if o.hasRunnerForLocked(b.key()) {
+			o.spawned[b.key()] = b
 		} else {
 			b.SpawnedAt = time.Time{}
-			o.backlog[b.ID] = b // its runner was lost with the crash
+			o.backlog[b.key()] = b // its runner was lost with the crash
 		}
 	}
 	o.lastSaved = raw

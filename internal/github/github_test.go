@@ -129,3 +129,32 @@ func TestListReposSkipsPublicByDefault(t *testing.T) {
 		t.Fatalf("allow public: %v", r)
 	}
 }
+
+func TestCoversAndOwns(t *testing.T) {
+	org, _ := New(Options{Org: "Acme", Token: "x"})
+	user, _ := New(Options{User: "alice", Token: "x"})
+	repo, _ := New(Options{Repo: "bob/x", Token: "x"})
+	cases := []struct {
+		c    *Client
+		repo string
+		want bool
+	}{
+		{org, "acme/app", true}, {org, "ACME/App", true}, {org, "alice/app", false}, {org, "acme", false},
+		{user, "Alice/dots", true}, {user, "acme/app", false},
+		{repo, "Bob/X", true}, {repo, "bob/y", false},
+	}
+	for _, tc := range cases {
+		if got := tc.c.Covers(tc.repo); got != tc.want {
+			t.Errorf("%s Covers(%q) = %v", tc.c.ScopeFor(""), tc.repo, got)
+		}
+	}
+	if !org.Owns("orgs/acme") || org.Owns("orgs/other") || !org.Owns("repos/acme/app") {
+		t.Error("org Owns wrong")
+	}
+	if !user.Owns(user.ScopeFor("Alice/Dots")) || user.Owns("orgs/alice") || user.Owns("repos/bob/x") {
+		t.Error("user Owns wrong")
+	}
+	if !repo.Owns("repos/bob/x") || repo.Owns("repos/bob/y") || repo.Owns("bogus") {
+		t.Error("repo Owns wrong")
+	}
+}

@@ -7,6 +7,7 @@ import (
 	"net"
 	"net/http"
 	"net/netip"
+	"slices"
 	"time"
 
 	"github.com/ephemeralrunners/pve-gh-runners/internal/github"
@@ -29,7 +30,16 @@ func (o *Orchestrator) WebhookHandler() http.Handler {
 			http.Error(w, "bad body", http.StatusBadRequest)
 			return
 		}
-		if !github.VerifySignature(o.cfg.GitHub.WebhookSecret, r.Header.Get("X-Hub-Signature-256"), body) {
+		// Accounts may have different webhook secrets (or share one, e.g. a
+		// GitHub App's webhook): remember which accounts the signature is valid for.
+		sig := r.Header.Get("X-Hub-Signature-256")
+		var signedFor []*account
+		for _, a := range o.accounts {
+			if a.cfg.WebhookSecret != "" && github.VerifySignature(a.cfg.WebhookSecret, sig, body) {
+				signedFor = append(signedFor, a)
+			}
+		}
+		if len(signedFor) == 0 {
 			o.log.Warn("webhook with bad signature", "remote", r.RemoteAddr, "delivery", r.Header.Get("X-GitHub-Delivery"))
 			http.Error(w, "bad signature", http.StatusUnauthorized)
 			return
@@ -49,13 +59,15 @@ func (o *Orchestrator) WebhookHandler() http.Handler {
 			return
 		}
 		// A GitHub App's webhook carries events from all its installations: only
-		// act on our own org / repo, or we would create runners that can never
-		// be assigned.
-		if !o.inScope(ev) {
+		// act on repositories of a configured account, and only when the event
+		// is signed with that account's secret.
+		a := o.accountForRepo(ev.Repository.FullName)
+		if a == nil || !slices.Contains(signedFor, a) {
+			o.log.Debug("ignoring job outside the configured accounts", "repo", ev.Repository.FullName, "job", ev.WorkflowJob.ID)
 			w.WriteHeader(http.StatusAccepted)
 			return
 		}
-		if !ev.Repository.Private && !o.cfg.GitHub.AllowPublicRepos && ev.Action == "queued" {
+		if !ev.Repository.Private && !a.cfg.AllowPublicRepos && ev.Action == "queued" {
 			o.log.Debug("ignoring job from a public repository", "repo", ev.Repository.FullName, "job", ev.WorkflowJob.ID)
 			w.WriteHeader(http.StatusAccepted)
 			return
@@ -64,46 +76,13 @@ func (o *Orchestrator) WebhookHandler() http.Handler {
 		case "queued":
 			o.JobQueued(ev.WorkflowJob, ev.Repository.FullName)
 		case "in_progress":
-			o.JobStarted(ev.WorkflowJob)
+			o.JobStarted(ev.WorkflowJob, ev.Repository.FullName)
 		case "completed":
-			o.JobCompleted(ev.WorkflowJob)
+			o.JobCompleted(ev.WorkflowJob, ev.Repository.FullName)
 		}
 		w.WriteHeader(http.StatusAccepted)
 	})
 	return mux
-}
-
-func (o *Orchestrator) inScope(ev *github.WorkflowJobEvent) bool {
-	if repo := o.cfg.GitHub.Repo; repo != "" {
-		return equalFold(ev.Repository.FullName, repo)
-	}
-	owner := ev.Repository.Owner.Login
-	if owner == "" {
-		owner = ev.Organization.Login
-	}
-	if user := o.cfg.GitHub.User; user != "" {
-		return ev.Repository.FullName != "" && equalFold(owner, user)
-	}
-	return equalFold(owner, o.cfg.GitHub.Org)
-}
-
-func equalFold(a, b string) bool {
-	if len(a) != len(b) {
-		return false
-	}
-	for i := 0; i < len(a); i++ {
-		x, y := a[i], b[i]
-		if 'A' <= x && x <= 'Z' {
-			x += 'a' - 'A'
-		}
-		if 'A' <= y && y <= 'Z' {
-			y += 'a' - 'A'
-		}
-		if x != y {
-			return false
-		}
-	}
-	return true
 }
 
 // StatusHandler serves /status (runners, backlog, repo names). It is meant for

@@ -74,6 +74,20 @@ type Instance struct {
 	jobAttempt int
 }
 
+// jobKey identifies a job: its repository (lowercased) and ID. Keying jobs by
+// repository means a webhook signed for one account cannot touch another
+// account's jobs.
+type jobKey string
+
+func keyOf(repo string, id int64) jobKey {
+	return jobKey(strings.ToLower(repo) + "#" + strconv.FormatInt(id, 10))
+}
+
+func (b *backlogJob) key() jobKey { return keyOf(b.Repo, b.ID) }
+
+// jobKey is the job this instance was created for (or now serves).
+func (in *Instance) jobKey() jobKey { return keyOf(in.JobRepo, in.JobID) }
+
 type backlogJob struct {
 	ID        int64     `json:"id"`
 	Repo      string    `json:"repo"`
@@ -87,23 +101,25 @@ type backlogJob struct {
 type Orchestrator struct {
 	cfg *config.Config
 	pve *proxmox.Client
-	gh  *github.Client
-	log *slog.Logger
+	// accounts are the configured GitHub accounts; each repository belongs to
+	// exactly one of them (config validation guarantees it).
+	accounts []*account
+	log      *slog.Logger
 
 	profiles map[string]*config.Profile
 	hostRe   *regexp.Regexp // matches hostnames we create
 
 	mu         sync.Mutex
-	instances  map[int]*Instance      // by VMID
-	byHost     map[string]*Instance   // hostname -> instance, only while its JIT config is unclaimed
-	backlog    map[int64]*backlogJob  // jobs waiting for a runner
-	spawned    map[int64]*backlogJob  // jobs a runner was created for, not yet seen started
-	done       map[int64]time.Time    // jobs seen started/completed
-	pending    map[*Instance]bool     // scheduled, VMID not yet allocated
-	blocked    map[int]time.Time      // VMIDs that collided with someone else's guest
-	registered map[int64]registration // GitHub runners we registered and have not seen removed
-	visibility map[string]visibility  // poll_repos visibility cache
-	cloneMu    map[int]*sync.Mutex    // per template VMID
+	instances  map[int]*Instance          // by VMID
+	byHost     map[string]*Instance       // hostname -> instance, only while its JIT config is unclaimed
+	backlog    map[jobKey]*backlogJob     // jobs waiting for a runner
+	spawned    map[jobKey]*backlogJob     // jobs a runner was created for, not yet seen started
+	done       map[jobKey]time.Time       // jobs seen started/completed
+	pending    map[*Instance]bool         // scheduled, VMID not yet allocated
+	blocked    map[int]time.Time          // VMIDs that collided with someone else's guest
+	registered map[runnerKey]registration // GitHub runners we registered and have not seen removed
+	visibility map[string]visibility      // poll_repos visibility cache
+	cloneMu    map[int]*sync.Mutex        // per template VMID
 	allocMu    sync.Mutex
 	saveMu     sync.Mutex
 	lastSaved  []byte
@@ -115,18 +131,29 @@ type Orchestrator struct {
 	wg        sync.WaitGroup
 }
 
-func New(cfg *config.Config, pve *proxmox.Client, gh *github.Client, log *slog.Logger) *Orchestrator {
+// account pairs a configured GitHub account with its API client.
+type account struct {
+	cfg *config.GitHubAccount
+	gh  *github.Client
+}
+
+// New creates an orchestrator. clients[i] is the API client for
+// cfg.GitHub.Accounts[i].
+func New(cfg *config.Config, pve *proxmox.Client, clients []*github.Client, log *slog.Logger) *Orchestrator {
+	if len(clients) != len(cfg.GitHub.Accounts) {
+		panic("orchestrator: one GitHub client per account is required")
+	}
 	o := &Orchestrator{
-		cfg: cfg, pve: pve, gh: gh, log: log,
+		cfg: cfg, pve: pve, log: log,
 		profiles:     map[string]*config.Profile{},
 		instances:    map[int]*Instance{},
 		byHost:       map[string]*Instance{},
-		backlog:      map[int64]*backlogJob{},
-		spawned:      map[int64]*backlogJob{},
-		done:         map[int64]time.Time{},
+		backlog:      map[jobKey]*backlogJob{},
+		spawned:      map[jobKey]*backlogJob{},
+		done:         map[jobKey]time.Time{},
 		pending:      map[*Instance]bool{},
 		blocked:      map[int]time.Time{},
-		registered:   map[int64]registration{},
+		registered:   map[runnerKey]registration{},
 		visibility:   map[string]visibility{},
 		cloneMu:      map[int]*sync.Mutex{},
 		startGrace:   defaultStartGrace,
@@ -134,6 +161,9 @@ func New(cfg *config.Config, pve *proxmox.Client, gh *github.Client, log *slog.L
 		kick:         make(chan struct{}, 1),
 		reconcile:    make(chan struct{}, 1),
 		hostRe:       regexp.MustCompile(`^` + regexp.QuoteMeta(cfg.NamePrefix) + `-[0-9]+-[0-9a-f]{24}$`),
+	}
+	for i := range cfg.GitHub.Accounts {
+		o.accounts = append(o.accounts, &account{cfg: &cfg.GitHub.Accounts[i], gh: clients[i]})
 	}
 	for i := range cfg.Profiles {
 		p := &cfg.Profiles[i]
@@ -143,6 +173,28 @@ func New(cfg *config.Config, pve *proxmox.Client, gh *github.Client, log *slog.L
 		}
 	}
 	return o
+}
+
+// accountForRepo returns the account a job in repo ("owner/name") belongs to,
+// or nil if no configured account covers it.
+func (o *Orchestrator) accountForRepo(repo string) *account {
+	for _, a := range o.accounts {
+		if a.gh.Covers(repo) {
+			return a
+		}
+	}
+	return nil
+}
+
+// accountForScope returns the account whose credentials manage runners in
+// scope, or nil (e.g. the account was removed from the config).
+func (o *Orchestrator) accountForScope(scope github.Scope) *account {
+	for _, a := range o.accounts {
+		if a.gh.Owns(scope) {
+			return a
+		}
+	}
+	return nil
 }
 
 func randHex(n int) string {
@@ -196,28 +248,29 @@ func (o *Orchestrator) JobQueued(j github.Job, repo string) {
 		o.log.Debug("ignoring job: no profile matches its labels", "job", j.ID, "repo", repo, "labels", j.Labels)
 		return
 	}
+	k := keyOf(repo, j.ID)
 	o.mu.Lock()
 	defer o.mu.Unlock()
-	if _, ok := o.done[j.ID]; ok {
+	if _, ok := o.done[k]; ok {
 		return
 	}
-	if _, ok := o.backlog[j.ID]; ok {
+	if _, ok := o.backlog[k]; ok {
 		return
 	}
-	if b, ok := o.spawned[j.ID]; ok {
+	if b, ok := o.spawned[k]; ok {
 		// Still queued at GitHub. Fine while a runner made for it exists; if that
 		// runner is gone (e.g. it exited without taking a job), queue it again.
-		if o.hasRunnerForLocked(j.ID) || time.Since(b.SpawnedAt) < o.startGrace {
+		if o.hasRunnerForLocked(k) || time.Since(b.SpawnedAt) < o.startGrace {
 			return
 		}
-		delete(o.spawned, j.ID)
+		delete(o.spawned, k)
 		b.SpawnedAt, b.NotBefore = time.Time{}, time.Time{}
-		o.backlog[j.ID] = b
+		o.backlog[k] = b
 		o.log.Info("job still queued but its runner is gone; queueing again", "job", j.ID, "repo", repo)
 		poke(o.kick)
 		return
 	}
-	o.backlog[j.ID] = &backlogJob{ID: j.ID, Repo: repo, Profile: p.Name, Added: time.Now()}
+	o.backlog[k] = &backlogJob{ID: j.ID, Repo: repo, Profile: p.Name, Added: time.Now()}
 	o.log.Info("job queued", "job", j.ID, "repo", repo, "profile", p.Name, "labels", j.Labels)
 	poke(o.kick)
 }
@@ -225,28 +278,49 @@ func (o *Orchestrator) JobQueued(j github.Job, repo string) {
 type registration struct {
 	Since time.Time    `json:"since"`
 	Scope github.Scope `json:"scope"`
+	ID    int64        `json:"id"`
 }
 
-func (o *Orchestrator) hasRunnerForLocked(job int64) bool {
+// runnerKey identifies a runner registration. Runner IDs are only unique
+// within one GitHub host, so the scope is part of the key.
+type runnerKey string
+
+func runnerKeyOf(scope github.Scope, id int64) runnerKey {
+	return runnerKey(string(scope) + "#" + strconv.FormatInt(id, 10))
+}
+
+func (o *Orchestrator) registerLocked(scope github.Scope, id int64, since time.Time) {
+	o.registered[runnerKeyOf(scope, id)] = registration{Since: since, Scope: scope, ID: id}
+}
+
+func (o *Orchestrator) hasRunnerForLocked(job jobKey) bool {
 	for _, in := range o.instances {
-		if in.JobID == job && in.State != StateDraining {
+		if in.jobKey() == job && in.State != StateDraining {
 			return true
 		}
 	}
 	for in := range o.pending {
-		if in.JobID == job {
+		if in.jobKey() == job {
 			return true
 		}
 	}
 	return false
 }
 
-func (o *Orchestrator) instanceByRunnerLocked(name string) *Instance {
+// instanceByRunnerLocked finds our runner named name, but only if it could
+// have taken a job from repo: registered on that repo, or on its org. So an
+// event about one account's repository never affects another account's runners.
+func (o *Orchestrator) instanceByRunnerLocked(name, repo string) *Instance {
 	if name == "" {
 		return nil
 	}
+	a := o.accountForRepo(repo)
+	if a == nil {
+		return nil
+	}
+	scope := a.gh.ScopeFor(repo)
 	for _, in := range o.instances {
-		if in.RunnerName == name {
+		if in.RunnerName == name && in.Scope == scope {
 			return in
 		}
 	}
@@ -258,20 +332,21 @@ func (o *Orchestrator) instanceByRunnerLocked(name string) *Instance {
 // GitHub hands a queued job to any idle runner with matching labels, so the
 // runner we created for job X may start job Y instead. In that case X still
 // needs a runner: it goes back to the backlog.
-func (o *Orchestrator) JobStarted(j github.Job) {
+func (o *Orchestrator) JobStarted(j github.Job, repo string) {
 	o.mu.Lock()
 	defer o.mu.Unlock()
-	o.jobTakenLocked(j.ID)
-	in := o.instanceByRunnerLocked(j.RunnerName)
+	k := keyOf(repo, j.ID)
+	o.jobTakenLocked(k)
+	in := o.instanceByRunnerLocked(j.RunnerName, repo)
 	if in == nil {
 		return
 	}
 	in.Busy = true
-	x := in.JobID
-	if x == 0 || x == j.ID {
+	x, xID, xRepo := in.jobKey(), in.JobID, in.JobRepo
+	if xID == 0 || x == k {
 		return
 	}
-	in.JobID = j.ID
+	in.JobID, in.JobRepo = j.ID, repo
 	if _, ok := o.spawned[x]; !ok {
 		return
 	}
@@ -279,27 +354,27 @@ func (o *Orchestrator) JobStarted(j github.Job) {
 	// the two simply swapped: that runner now serves x.
 	for _, other := range o.instances {
 		// (A runner registered on one repo can only take that repo's jobs.)
-		if other != in && other.JobID == j.ID && other.Scope == in.Scope && !other.Busy && other.State != StateDraining {
-			other.JobID = x
+		if other != in && other.jobKey() == k && other.Scope == in.Scope && !other.Busy && other.State != StateDraining {
+			other.JobID, other.JobRepo = xID, xRepo
 			return
 		}
 	}
 	for other := range o.pending {
-		if other.JobID == j.ID && other.Scope == in.Scope {
-			other.JobID = x
+		if other.jobKey() == k && other.Scope == in.Scope {
+			other.JobID, other.JobRepo = xID, xRepo
 			return
 		}
 	}
 	o.log.Info("runner took a different job; re-queueing the job it was created for",
-		"runner", in.RunnerName, "took", j.ID, "requeued", x)
-	o.requeueLocked(&Instance{JobID: x, Profile: in.Profile, JobRepo: in.JobRepo}, "runner took another job", false)
+		"runner", in.RunnerName, "took", j.ID, "requeued", xID)
+	o.requeueLocked(&Instance{JobID: xID, Profile: in.Profile, JobRepo: xRepo}, "runner took another job", false)
 }
 
 // JobCompleted drops the job (it may have been cancelled while queued).
-func (o *Orchestrator) JobCompleted(j github.Job) {
+func (o *Orchestrator) JobCompleted(j github.Job, repo string) {
 	o.mu.Lock()
-	o.jobTakenLocked(j.ID)
-	ours := o.instanceByRunnerLocked(j.RunnerName) != nil
+	o.jobTakenLocked(keyOf(repo, j.ID))
+	ours := o.instanceByRunnerLocked(j.RunnerName, repo) != nil
 	o.mu.Unlock()
 	if ours {
 		// The container powers itself off after the job; reclaim it soon.
@@ -307,10 +382,10 @@ func (o *Orchestrator) JobCompleted(j github.Job) {
 	}
 }
 
-func (o *Orchestrator) jobTakenLocked(id int64) {
-	delete(o.backlog, id)
-	delete(o.spawned, id)
-	o.done[id] = time.Now()
+func (o *Orchestrator) jobTakenLocked(k jobKey) {
+	delete(o.backlog, k)
+	delete(o.spawned, k)
+	o.done[k] = time.Now()
 }
 
 // ---------------------------------------------------------------- scheduler
@@ -354,7 +429,7 @@ func (o *Orchestrator) schedule(ctx context.Context) {
 	// Expire old bookkeeping. GitHub fails jobs that stay queued for 24h.
 	for id, b := range o.backlog {
 		if now.Sub(b.Added) > o.cfg.BacklogTTL {
-			o.log.Warn("dropping job from backlog: too old", "job", id, "repo", b.Repo)
+			o.log.Warn("dropping job from backlog: too old", "job", b.ID, "repo", b.Repo)
 			delete(o.backlog, id)
 		}
 	}
@@ -387,16 +462,22 @@ func (o *Orchestrator) schedule(ctx context.Context) {
 		}
 		p := o.profiles[b.Profile]
 		if p == nil {
-			delete(o.backlog, b.ID) // profile removed from config
+			delete(o.backlog, b.key()) // profile removed from config
+			continue
+		}
+		acct := o.accountForRepo(b.Repo)
+		if acct == nil {
+			o.log.Warn("dropping job: no configured GitHub account covers its repository", "job", b.ID, "repo", b.Repo)
+			delete(o.backlog, b.key()) // e.g. its account was removed from the config
 			continue
 		}
 		if per[p.Name] >= p.MaxRunners || now.Before(b.NotBefore) {
 			continue
 		}
-		delete(o.backlog, b.ID)
+		delete(o.backlog, b.key())
 		b.SpawnedAt = now
-		o.spawned[b.ID] = b
-		in := &Instance{Profile: p.Name, JobID: b.ID, JobRepo: b.Repo, Scope: o.gh.ScopeFor(b.Repo), State: StateProvisioning, Created: now, jobAttempt: b.Attempts}
+		o.spawned[b.key()] = b
+		in := &Instance{Profile: p.Name, JobID: b.ID, JobRepo: b.Repo, Scope: acct.gh.ScopeFor(b.Repo), State: StateProvisioning, Created: now, jobAttempt: b.Attempts}
 		o.pending[in] = true
 		total++
 		per[p.Name]++
@@ -413,21 +494,21 @@ func (o *Orchestrator) schedule(ctx context.Context) {
 // Non-failures still wait briefly so that a late in_progress webhook (or, when
 // polling, the next poll) can tell us the job is no longer queued.
 func (o *Orchestrator) requeueLocked(in *Instance, why string, failure bool) {
-	id := in.JobID
+	id, k := in.JobID, in.jobKey()
 	if id == 0 {
 		return
 	}
-	if _, taken := o.done[id]; taken {
+	if _, taken := o.done[k]; taken {
 		return
 	}
-	if _, waiting := o.backlog[id]; waiting {
+	if _, waiting := o.backlog[k]; waiting {
 		return
 	}
-	b := o.spawned[id]
+	b := o.spawned[k]
 	if b == nil {
 		b = &backlogJob{ID: id, Repo: in.JobRepo, Profile: in.Profile, Added: in.Created, Attempts: in.jobAttempt}
 	}
-	delete(o.spawned, id)
+	delete(o.spawned, k)
 	delay := 20 * time.Second
 	if o.cfg.GitHub.Polling() && o.cfg.GitHub.PollInterval+15*time.Second > delay {
 		delay = o.cfg.GitHub.PollInterval + 15*time.Second
@@ -436,7 +517,7 @@ func (o *Orchestrator) requeueLocked(in *Instance, why string, failure bool) {
 		b.Attempts++
 		if b.Attempts >= maxAttempts {
 			o.log.Error("giving up on job after repeated runner failures", "job", id, "repo", b.Repo, "reason", why)
-			o.done[id] = time.Now()
+			o.done[k] = time.Now()
 			return
 		}
 		delay = time.Duration(b.Attempts*b.Attempts) * 30 * time.Second
@@ -447,7 +528,7 @@ func (o *Orchestrator) requeueLocked(in *Instance, why string, failure bool) {
 		b.Added = time.Now()
 	}
 	if _, ok := o.profiles[b.Profile]; ok {
-		o.backlog[id] = b
+		o.backlog[k] = b
 		poke(o.kick)
 	}
 }
@@ -601,14 +682,26 @@ func (o *Orchestrator) doProvision(ctx context.Context, p *config.Profile, in *I
 	log.Info("cloned template", "template", p.Template, "node", in.Node)
 
 	// 2. Register the JIT runner.
-	jit, err := o.gh.GenerateJITConfig(ctx, in.Scope, in.RunnerName, p.Labels, p.RunnerGroupID, p.WorkFolder)
+	acct := o.accountForScope(in.Scope)
+	if acct == nil {
+		return fmt.Errorf("no configured GitHub account manages %s", in.Scope)
+	}
+	// Runner groups exist only for org runners; repo runners use the default group.
+	group := int64(0)
+	if strings.HasPrefix(string(in.Scope), "orgs/") {
+		group = p.RunnerGroupID
+		if acct.cfg.RunnerGroupID != 0 {
+			group = acct.cfg.RunnerGroupID
+		}
+	}
+	jit, err := acct.gh.GenerateJITConfig(ctx, in.Scope, in.RunnerName, p.Labels, group, p.WorkFolder)
 	if err != nil {
 		return fmt.Errorf("generate JIT config: %w", err)
 	}
 	o.mu.Lock()
 	in.RunnerID = jit.Runner.ID
 	in.jit = jit.EncodedJITConfig
-	o.registered[jit.Runner.ID] = registration{Since: time.Now(), Scope: in.Scope}
+	o.registerLocked(in.Scope, jit.Runner.ID, time.Now())
 	o.mu.Unlock()
 
 	// 3. Configure.
@@ -799,14 +892,18 @@ func (o *Orchestrator) destroy(ctx context.Context, in *Instance, reason string)
 	log := o.log.With("vmid", vmid, "runner", in.RunnerName, "reason", reason)
 	log.Info("destroying runner")
 
-	if runnerID != 0 {
-		if err := o.gh.DeleteRunner(ctx, scope, runnerID); err != nil {
+	acct := o.accountForScope(scope)
+	if runnerID != 0 && acct == nil {
+		log.Warn("cannot delete GitHub runner: no configured account manages its scope", "scope", scope)
+	}
+	if runnerID != 0 && acct != nil {
+		if err := acct.gh.DeleteRunner(ctx, scope, runnerID); err != nil {
 			// Busy runners cannot be deleted; once the container is gone the runner
 			// goes offline and the orphan sweep removes it.
 			log.Warn("could not delete GitHub runner (the orphan sweep will retry)", "err", err)
 		} else {
 			o.mu.Lock()
-			delete(o.registered, runnerID)
+			delete(o.registered, runnerKeyOf(scope, runnerID))
 			o.mu.Unlock()
 		}
 	}

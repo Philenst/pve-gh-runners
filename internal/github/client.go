@@ -58,6 +58,43 @@ func (c *Client) ScopeFor(repo string) Scope {
 	}
 }
 
+// Covers reports whether a job in repo ("owner/name") belongs to this
+// client's account: the configured repo, or any repo of the org or user.
+func (c *Client) Covers(repo string) bool {
+	owner, name, ok := strings.Cut(repo, "/")
+	if !ok || owner == "" || name == "" {
+		return false
+	}
+	switch {
+	case c.repo != "":
+		return strings.EqualFold(repo, c.repo)
+	case c.org != "":
+		return strings.EqualFold(owner, c.org)
+	default:
+		return strings.EqualFold(owner, c.user)
+	}
+}
+
+// Owns reports whether runners registered in scope are managed with this
+// client's credentials.
+func (c *Client) Owns(scope Scope) bool {
+	s := strings.ToLower(string(scope))
+	if org, ok := strings.CutPrefix(s, "orgs/"); ok {
+		org, err := url.PathUnescape(org)
+		return err == nil && c.org != "" && strings.EqualFold(org, c.org)
+	}
+	if rest, ok := strings.CutPrefix(s, "repos/"); ok {
+		owner, name, _ := strings.Cut(rest, "/")
+		owner, err1 := url.PathUnescape(owner)
+		name, err2 := url.PathUnescape(name)
+		if err1 != nil || err2 != nil {
+			return false
+		}
+		return c.Covers(owner + "/" + name)
+	}
+	return false
+}
+
 type Options struct {
 	APIURL string
 	Org    string

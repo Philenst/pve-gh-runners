@@ -143,7 +143,30 @@ GitHub has no account-level runners, so in `user:` mode each one-job runner is r
 
 A fine-grained token with "All repositories" also works, but personal accounts have no account-wide webhook, so it needs `poll_all_repos: true` or a webhook on every repo.
 
-Jobs from **public** repositories are ignored unless you set `allow_public_repos: true`, because anyone can open a pull request on a public repo. This applies in every mode.
+#### Several accounts
+
+One daemon can serve several accounts, for example your organization and your personal repos. List them under `github.accounts`, each with its own credentials, webhook secret and polling options:
+
+```yaml
+github:
+  accounts:
+    - org: my-org
+      app_id: "..."
+      installation_id: ...
+      private_key_file: /etc/pve-gh-runners/github-app.pem
+      webhook_secret_file: /etc/pve-gh-runners/webhook-secret-org
+    - user: your-login
+      token_file: /etc/pve-gh-runners/github-token-user
+      poll_all_repos: true
+```
+
+- Each job is handled by the account that owns its repository, and its runner is registered with that account's credentials. Each repository must belong to exactly one account: the same org or user twice, or a `repo:` account inside a configured org or user, is rejected.
+- All accounts share the profiles, templates, `max_runners` and ports. Webhooks from every account go to the same `/webhook` URL; an event is only accepted when it is signed with the secret of the account that owns the repository.
+- `api_url`, `poll_interval` and a `webhook_secret` / `webhook_secret_file` may also be set next to `accounts:`. Accounts without their own secret use the shared one, which suits a single GitHub App installed on several accounts.
+- A profile's `runner_group_id` applies to org runners only. Runner group IDs belong to one org, so with several org accounts set `runner_group_id` on each org account instead.
+- Jobs are tracked by repository and ID, and a webhook only affects jobs and runners of the account whose secret signed it. Someone who knows one account's webhook secret cannot interfere with another account's jobs.
+
+Jobs from **public** repositories are ignored unless you set `allow_public_repos: true`, because anyone can open a pull request on a public repo. This applies in every mode, and is set per account.
 
 Webhook: in org or repo settings → Webhooks:
 - Payload URL: `https://<public-host>/webhook`
@@ -205,7 +228,7 @@ A job goes to the first profile whose `labels` contain **every** label in its `r
   - when set, the VMID is in `vmid_min..vmid_max`
 
   Before stopping or deleting a guest it checks the guest's exact live name again. It only deletes GitHub runner registrations it created itself.
-- If you run several daemons on one cluster or org, give each its own `tag`, `name_prefix` and VMID range.
+- If you run several daemons on one cluster or org, give each its own `tag`, `name_prefix` and VMID range. To serve several GitHub accounts, one daemon with `github.accounts` is simpler.
 - `/status` lists repository names. It listens on `127.0.0.1:8082` only. The runner port serves nothing but `/jit/...` and `/healthz`.
 
 ## How scaling works

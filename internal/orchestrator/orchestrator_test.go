@@ -10,6 +10,7 @@ import (
 	"net/http/httptest"
 	"os"
 	"path/filepath"
+	"sort"
 	"strconv"
 	"strings"
 	"sync"
@@ -164,7 +165,9 @@ type fakeGH struct {
 	nextID  int64
 	public  map[string]bool // repos reported as public by GET /repos/{o}/{r}
 	labels  [][]string
-	paths   []string // "METHOD path" of every runner-related request
+	paths   []string          // "METHOD path" of every runner-related request
+	tokens  map[string]string // "METHOD path" -> bearer token of the last such request
+	groups  []int64           // runner_group_id of each generate-jitconfig request
 }
 
 func (f *fakeGH) ServeHTTP(w http.ResponseWriter, r *http.Request) {
@@ -173,6 +176,10 @@ func (f *fakeGH) ServeHTTP(w http.ResponseWriter, r *http.Request) {
 	p := r.URL.Path
 	if strings.Contains(p, "/actions/") {
 		f.paths = append(f.paths, r.Method+" "+p)
+		if f.tokens == nil {
+			f.tokens = map[string]string{}
+		}
+		f.tokens[r.Method+" "+p] = strings.TrimPrefix(r.Header.Get("Authorization"), "Bearer ")
 	}
 	switch {
 	case r.Method == "GET" && strings.Count(p, "/") == 3 && strings.HasPrefix(p, "/repos/"):
@@ -181,11 +188,13 @@ func (f *fakeGH) ServeHTTP(w http.ResponseWriter, r *http.Request) {
 		var in struct {
 			Name   string   `json:"name"`
 			Labels []string `json:"labels"`
+			Group  int64    `json:"runner_group_id"`
 		}
 		body, _ := io.ReadAll(r.Body)
 		json.Unmarshal(body, &in)
 		f.nextID++
 		f.labels = append(f.labels, in.Labels)
+		f.groups = append(f.groups, in.Group)
 		rn := &github.Runner{ID: f.nextID, Name: in.Name, Status: "offline"}
 		f.runners[rn.ID] = rn
 		w.WriteHeader(201)
@@ -237,9 +246,17 @@ type harness struct {
 	gh  *fakeGH
 	jit *httptest.Server
 	cfg *config.Config
+	ghc []*github.Client
 }
 
 func newHarness(t *testing.T, mutate func(*config.Config)) *harness {
+	t.Helper()
+	return newHarnessGitHub(t, `{api_url: %q, org: acme, token: x, webhook_secret: hook}`, mutate)
+}
+
+// newHarnessGitHub uses ghYAML (with one %q for the fake GitHub URL) as the
+// github: section.
+func newHarnessGitHub(t *testing.T, ghYAML string, mutate func(*config.Config)) *harness {
 	t.Helper()
 	fp := newFakePVE()
 	fg := &fakeGH{runners: map[int64]*github.Runner{}}
@@ -251,13 +268,13 @@ func newHarness(t *testing.T, mutate func(*config.Config)) *harness {
 	dir := t.TempDir()
 	yaml := fmt.Sprintf(`
 proxmox: {url: %q, token_id: "u@pve!t", token_secret: s}
-github: {api_url: %q, org: acme, token: x, webhook_secret: hook}
+github: %s
 max_runners: 2
 boot_timeout: 2s
 idle_timeout: 2s
 profiles:
   - {name: default, labels: [linux, x64], node: pve1, template: 9000}
-`, ps.URL, gs.URL)
+`, ps.URL, fmt.Sprintf(ghYAML, gs.URL))
 	path := filepath.Join(dir, "c.yaml")
 	os.WriteFile(path, []byte(yaml), 0o600)
 	cfg, err := config.Load(path)
@@ -269,7 +286,11 @@ profiles:
 		mutate(cfg)
 	}
 	pc, _ := proxmox.New(proxmox.Options{URL: ps.URL, TokenID: "u@pve!t", TokenSecret: "s"})
-	gc, _ := github.New(github.Options{APIURL: gs.URL, Org: cfg.GitHub.Org, Repo: cfg.GitHub.Repo, User: cfg.GitHub.User, Token: "x"})
+	var gc []*github.Client
+	for _, a := range cfg.GitHub.Accounts {
+		c, _ := github.New(github.Options{APIURL: gs.URL, Org: a.Org, Repo: a.Repo, User: a.User, Token: a.Token})
+		gc = append(gc, c)
+	}
 	log := slog.New(slog.NewTextHandler(io.Discard, nil))
 	if testing.Verbose() {
 		log = slog.New(slog.NewTextHandler(os.Stderr, &slog.HandlerOptions{Level: slog.LevelDebug}))
@@ -278,7 +299,7 @@ profiles:
 	o.startGrace = 0 // the fake PVE has no stats lag
 	js := httptest.NewServer(o.RunnerHandler())
 	t.Cleanup(js.Close)
-	return &harness{o: o, pve: fp, gh: fg, jit: js, cfg: cfg}
+	return &harness{o: o, pve: fp, gh: fg, jit: js, cfg: cfg, ghc: gc}
 }
 
 func eventually(t *testing.T, what string, cond func() bool) {
@@ -355,7 +376,7 @@ func TestFullLifecycle(t *testing.T) {
 	}
 
 	// Job runs, container powers off -> reconcile destroys it.
-	h.o.JobStarted(github.Job{ID: 1, RunnerName: in.RunnerName})
+	h.o.JobStarted(github.Job{ID: 1, RunnerName: in.RunnerName}, "acme/app")
 	h.pve.setStatus(in.VMID, "stopped")
 	h.o.reconcileOnce(ctx)
 	if h.pve.count() != 0 || len(h.instances()) != 0 {
@@ -387,7 +408,7 @@ func TestCapacityAndBacklog(t *testing.T) {
 		t.Fatalf("want 2 containers + 3 backlog, got %d + %d", h.pve.count(), len(h.o.Status().Backlog))
 	}
 	// Job 3 gets picked up elsewhere -> leaves backlog.
-	h.o.JobStarted(github.Job{ID: 3, RunnerName: "someone-else"})
+	h.o.JobStarted(github.Job{ID: 3, RunnerName: "someone-else"}, "acme/app")
 	if len(h.o.Status().Backlog) != 2 {
 		t.Fatal("started job not removed from backlog")
 	}
@@ -396,7 +417,7 @@ func TestCapacityAndBacklog(t *testing.T) {
 	if code, _ := h.fetch(t, first.Hostname); code != 200 {
 		t.Fatal("fetch failed")
 	}
-	h.o.JobStarted(github.Job{ID: first.JobID, RunnerName: first.RunnerName})
+	h.o.JobStarted(github.Job{ID: first.JobID, RunnerName: first.RunnerName}, "acme/app")
 	h.pve.setStatus(first.VMID, "stopped")
 	h.o.reconcileOnce(ctx)
 	h.o.schedule(ctx)
@@ -488,15 +509,15 @@ func TestAdoptAfterRestartAndOrphanSweep(t *testing.T) {
 	h.gh.runners[102] = &github.Runner{ID: 102, Name: "ghr-556-abcdef", Status: "offline"} // looks like ours, isn't
 	h.gh.mu.Unlock()
 	h.o.mu.Lock()
-	h.o.registered[100] = registration{Since: time.Now().Add(-time.Hour), Scope: "orgs/acme"}
+	h.o.registerLocked("orgs/acme", 100, time.Now().Add(-time.Hour))
 	h.o.mu.Unlock()
 	h.o.saveState() // no-op without a state file; registered IDs carried over below
 
 	// "Restart": a fresh orchestrator against the same backends.
 	pc, _ := proxmox.New(proxmox.Options{URL: h.o.cfg.Proxmox.URL, TokenID: "u@pve!t", TokenSecret: "s"})
-	o2 := New(h.cfg, pc, h.o.gh, h.o.log)
+	o2 := New(h.cfg, pc, h.ghc, h.o.log)
 	o2.startGrace = 0
-	o2.registered[100] = registration{Since: time.Now().Add(-time.Hour), Scope: "orgs/acme"}
+	o2.registerLocked("orgs/acme", 100, time.Now().Add(-time.Hour))
 	o2.reconcileOnce(ctx)
 	st := o2.Status()
 	if len(st.Instances) != 1 || !st.Instances[0].Adopted || st.Instances[0].RunnerID != old.RunnerID || st.Instances[0].Profile != "default" {
@@ -613,7 +634,7 @@ func TestRunnerTakesOtherJobRequeuesOriginal(t *testing.T) {
 	h.o.JobQueued(github.Job{ID: 2, Labels: []string{"linux"}}, "acme/app") // waits: capacity 1
 	in := h.instances()[0]
 	// GitHub gives our runner job 2 instead of job 1.
-	h.o.JobStarted(github.Job{ID: 2, RunnerName: in.RunnerName})
+	h.o.JobStarted(github.Job{ID: 2, RunnerName: in.RunnerName}, "acme/app")
 	bl := h.o.Status().Backlog
 	if len(bl) != 1 || bl[0].ID != 1 {
 		t.Fatalf("job 1 should be back in the backlog, got %+v", bl)
@@ -629,7 +650,7 @@ func TestRestartFromStateFile(t *testing.T) {
 	eventually(t, "booting", func() bool { in := h.instances(); return len(in) == 1 && in[0].State == StateBooting })
 	h.o.JobQueued(github.Job{ID: 2, Labels: []string{"gpu"}}, "acme/app") // ignored
 	h.o.mu.Lock()
-	h.o.backlog[3] = &backlogJob{ID: 3, Repo: "acme/app", Profile: "default", Added: time.Now(), NotBefore: time.Now().Add(time.Hour)}
+	h.o.backlog[keyOf("acme/app", 3)] = &backlogJob{ID: 3, Repo: "acme/app", Profile: "default", Added: time.Now(), NotBefore: time.Now().Add(time.Hour)}
 	h.o.mu.Unlock()
 	host := h.instances()[0].Hostname
 	h.o.saveState()
@@ -638,7 +659,7 @@ func TestRestartFromStateFile(t *testing.T) {
 	}
 
 	pc, _ := proxmox.New(proxmox.Options{URL: h.cfg.Proxmox.URL, TokenID: "u@pve!t", TokenSecret: "s"})
-	o2 := New(h.cfg, pc, h.o.gh, h.o.log)
+	o2 := New(h.cfg, pc, h.ghc, h.o.log)
 	o2.startGrace = 0
 	o2.loadState()
 	o2.reconcileOnce(ctx)
@@ -732,11 +753,11 @@ func TestRunnersSwappingJobsDoNotRequeue(t *testing.T) {
 	h := newHarness(t, nil)
 	a := bootOne(t, h, 1)
 	b := bootOne(t, h, 2)
-	h.o.JobStarted(github.Job{ID: 2, RunnerName: a.RunnerName})
+	h.o.JobStarted(github.Job{ID: 2, RunnerName: a.RunnerName}, "acme/app")
 	if len(h.o.Status().Backlog) != 0 {
 		t.Fatal("swap caused a requeue")
 	}
-	h.o.JobStarted(github.Job{ID: 1, RunnerName: b.RunnerName})
+	h.o.JobStarted(github.Job{ID: 1, RunnerName: b.RunnerName}, "acme/app")
 	if len(h.o.Status().Backlog) != 0 {
 		t.Fatal("swap caused a requeue")
 	}
@@ -746,10 +767,10 @@ func TestRunnersSwappingJobsDoNotRequeue(t *testing.T) {
 }
 
 func TestPollDropsJobsNoLongerQueued(t *testing.T) {
-	h := newHarness(t, func(c *config.Config) { c.GitHub.PollRepos = []string{"acme/app"} })
+	h := newHarness(t, func(c *config.Config) { c.GitHub.Accounts[0].PollRepos = []string{"acme/app"} })
 	h.o.mu.Lock()
-	h.o.backlog[9] = &backlogJob{ID: 9, Repo: "acme/app", Profile: "default", Added: time.Now().Add(-time.Minute)}
-	h.o.backlog[10] = &backlogJob{ID: 10, Repo: "acme/other", Profile: "default", Added: time.Now().Add(-time.Minute)}
+	h.o.backlog[keyOf("acme/app", 9)] = &backlogJob{ID: 9, Repo: "acme/app", Profile: "default", Added: time.Now().Add(-time.Minute)}
+	h.o.backlog[keyOf("acme/other", 10)] = &backlogJob{ID: 10, Repo: "acme/other", Profile: "default", Added: time.Now().Add(-time.Minute)}
 	h.o.mu.Unlock()
 	h.o.pollOnce(context.Background())
 	bl := h.o.Status().Backlog
@@ -767,7 +788,7 @@ func TestQueuedAgainAfterRunnerLost(t *testing.T) {
 	h.o.mu.Unlock()
 	h.o.destroy(context.Background(), inst, "test")
 	h.o.mu.Lock()
-	h.o.spawned[4] = &backlogJob{ID: 4, Repo: "acme/app", Profile: "default", Added: time.Now(), SpawnedAt: time.Now().Add(-time.Hour)}
+	h.o.spawned[keyOf("acme/app", 4)] = &backlogJob{ID: 4, Repo: "acme/app", Profile: "default", Added: time.Now(), SpawnedAt: time.Now().Add(-time.Hour)}
 	h.o.mu.Unlock()
 	h.o.JobQueued(github.Job{ID: 4, Labels: []string{"linux"}}, "acme/app") // poll says still queued
 	if bl := h.o.Status().Backlog; len(bl) != 1 || bl[0].ID != 4 {
@@ -776,7 +797,7 @@ func TestQueuedAgainAfterRunnerLost(t *testing.T) {
 }
 
 func userMode(c *config.Config) {
-	c.GitHub.Org, c.GitHub.User = "", "alice"
+	c.GitHub.Accounts[0].Org, c.GitHub.Accounts[0].User = "", "alice"
 	c.Profiles[0].RunnerGroupID = 0
 }
 
@@ -835,9 +856,9 @@ func TestUserModeNoSwapAcrossRepos(t *testing.T) {
 	}
 	// The api runner took another api job (3): job 1 must be requeued, and the
 	// web runner (job 2) must not be re-targeted at an api job.
-	h2.o.JobStarted(github.Job{ID: 3, RunnerName: api.RunnerName})
+	h2.o.JobStarted(github.Job{ID: 3, RunnerName: api.RunnerName}, "alice/api")
 	h2.o.mu.Lock()
-	_, requeued := h2.o.backlog[1]
+	_, requeued := h2.o.backlog[keyOf("alice/api", 1)]
 	h2.o.mu.Unlock()
 	if !requeued {
 		t.Fatal("job 1 should be requeued")
@@ -873,12 +894,12 @@ func TestUserModeWebhookScope(t *testing.T) {
 }
 
 func TestPollSkipsPublicRepos(t *testing.T) {
-	h := newHarness(t, func(c *config.Config) { c.GitHub.PollRepos = []string{"acme/site"} })
+	h := newHarness(t, func(c *config.Config) { c.GitHub.Accounts[0].PollRepos = []string{"acme/site"} })
 	h.gh.mu.Lock()
 	h.gh.public = map[string]bool{"acme/site": true}
 	h.gh.mu.Unlock()
 	h.o.mu.Lock()
-	h.o.backlog[9] = &backlogJob{ID: 9, Repo: "acme/site", Profile: "default", Added: time.Now().Add(-time.Minute)}
+	h.o.backlog[keyOf("acme/site", 9)] = &backlogJob{ID: 9, Repo: "acme/site", Profile: "default", Added: time.Now().Add(-time.Minute)}
 	h.o.mu.Unlock()
 	h.o.pollOnce(context.Background())
 	// Not polled at all: the old backlog entry is neither confirmed nor dropped,
@@ -896,7 +917,373 @@ func TestPollSkipsPublicRepos(t *testing.T) {
 
 func TestScopeIsCaseInsensitive(t *testing.T) {
 	h := newHarness(t, userMode)
-	if h.o.gh.ScopeFor("Alice/API") != h.o.gh.ScopeFor("alice/api") {
+	if gh := h.o.accounts[0].gh; gh.ScopeFor("Alice/API") != gh.ScopeFor("alice/api") {
 		t.Fatal("scopes differ by case")
+	}
+}
+
+// ---- multiple accounts ----
+
+const multiGitHub = `
+  api_url: %q
+  accounts:
+    - {org: acme, token: org-tok, webhook_secret: acme-hook}
+    - {user: alice, token: user-tok, webhook_secret: alice-hook, poll_repos: [alice/api]}`
+
+func (f *fakeGH) tokenFor(path string) string {
+	f.mu.Lock()
+	defer f.mu.Unlock()
+	return f.tokens[path]
+}
+
+func TestMultiAccountRoutesEachJobToItsAccount(t *testing.T) {
+	h := newHarnessGitHub(t, multiGitHub, func(c *config.Config) {
+		c.MaxRunners = 3
+		c.Profiles[0].MaxRunners = 3
+		c.Profiles[0].RunnerGroupID = 5
+	})
+	ctx := context.Background()
+	h.o.JobQueued(github.Job{ID: 1, Labels: []string{"linux"}}, "acme/app")
+	h.o.JobQueued(github.Job{ID: 2, Labels: []string{"linux"}}, "Alice/API")
+	h.o.JobQueued(github.Job{ID: 3, Labels: []string{"linux"}}, "bob/x") // no account covers bob
+	h.o.schedule(ctx)
+	eventually(t, "2 booting", func() bool {
+		in := h.instances()
+		return len(in) == 2 && in[0].State == StateBooting && in[1].State == StateBooting
+	})
+	if got := h.gh.tokenFor("POST /orgs/acme/actions/runners/generate-jitconfig"); got != "org-tok" {
+		t.Fatalf("org runner registered with token %q", got)
+	}
+	if got := h.gh.tokenFor("POST /repos/alice/api/actions/runners/generate-jitconfig"); got != "user-tok" {
+		t.Fatalf("user runner registered with token %q (paths %v)", got, h.gh.paths)
+	}
+	if bl := h.o.Status().Backlog; len(bl) != 0 {
+		t.Fatalf("job outside every account should be dropped, backlog %+v", bl)
+	}
+	// The profile's runner group applies to org runners only.
+	h.gh.mu.Lock()
+	groups := map[int64]int{}
+	for _, g := range h.gh.groups {
+		groups[g]++
+	}
+	h.gh.mu.Unlock()
+	if groups[5] != 1 || groups[1] != 1 {
+		t.Fatalf("runner groups: %v", groups)
+	}
+
+	// Teardown deregisters each runner with its own account's credentials.
+	for _, in := range h.instances() {
+		h.pve.setStatus(in.VMID, "stopped")
+	}
+	h.o.reconcileOnce(ctx)
+	for _, in := range h.instances() {
+		t.Fatalf("instance left: %+v", in)
+	}
+	for path, want := range map[string]string{"/orgs/acme": "org-tok", "/repos/alice/api": "user-tok"} {
+		found := false
+		h.gh.mu.Lock()
+		for p, tok := range h.gh.tokens {
+			if strings.HasPrefix(p, "DELETE "+path+"/actions/runners/") {
+				found = true
+				if tok != want {
+					t.Errorf("%s deleted with token %q", p, tok)
+				}
+			}
+		}
+		h.gh.mu.Unlock()
+		if !found {
+			t.Errorf("no runner deleted under %s: %v", path, h.gh.paths)
+		}
+	}
+}
+
+func TestMultiAccountWebhookNeedsTheAccountsSecret(t *testing.T) {
+	h := newHarnessGitHub(t, multiGitHub, nil)
+	srv := httptest.NewServer(h.o.WebhookHandler())
+	defer srv.Close()
+	send := func(secret, body string) int {
+		req, _ := http.NewRequest("POST", srv.URL+"/webhook", strings.NewReader(body))
+		req.Header.Set("X-GitHub-Event", "workflow_job")
+		req.Header.Set("X-Hub-Signature-256", sign(secret, body))
+		resp, err := http.DefaultClient.Do(req)
+		if err != nil {
+			t.Fatal(err)
+		}
+		resp.Body.Close()
+		return resp.StatusCode
+	}
+	ev := func(id int, repo string) string {
+		return fmt.Sprintf(`{"action":"queued","workflow_job":{"id":%d,"labels":["linux"]},"repository":{"full_name":%q,"private":true}}`, id, repo)
+	}
+	if code := send("nope", ev(1, "acme/app")); code != http.StatusUnauthorized {
+		t.Fatalf("unknown secret: HTTP %d", code)
+	}
+	send("acme-hook", ev(2, "acme/app"))    // org job, org secret: queued
+	send("alice-hook", ev(3, "alice/api"))  // user job, user secret: queued
+	send("acme-hook", ev(4, "alice/dots"))  // user job signed with the org's secret: ignored
+	send("alice-hook", ev(5, "acme/other")) // org job signed with the user's secret: ignored
+	send("acme-hook", ev(6, "bob/x"))       // no account: ignored
+	var ids []int64
+	for _, b := range h.o.Status().Backlog {
+		ids = append(ids, b.ID)
+	}
+	sort.Slice(ids, func(i, j int) bool { return ids[i] < ids[j] })
+	if fmt.Sprint(ids) != "[2 3]" {
+		t.Fatalf("backlog %v, want [2 3]", ids)
+	}
+}
+
+func TestMultiAccountSharedWebhookSecret(t *testing.T) {
+	h := newHarnessGitHub(t, `
+  api_url: %q
+  webhook_secret: shared
+  accounts:
+    - {org: acme, token: org-tok}
+    - {user: alice, token: user-tok, allow_public_repos: true}`, nil)
+	srv := httptest.NewServer(h.o.WebhookHandler())
+	defer srv.Close()
+	for i, repo := range []string{"acme/app", "alice/site"} {
+		body := fmt.Sprintf(`{"action":"queued","workflow_job":{"id":%d,"labels":["linux"]},"repository":{"full_name":%q,"private":false}}`, i+1, repo)
+		req, _ := http.NewRequest("POST", srv.URL+"/webhook", strings.NewReader(body))
+		req.Header.Set("X-GitHub-Event", "workflow_job")
+		req.Header.Set("X-Hub-Signature-256", sign("shared", body))
+		resp, err := http.DefaultClient.Do(req)
+		if err != nil {
+			t.Fatal(err)
+		}
+		resp.Body.Close()
+	}
+	// acme does not allow public repos, alice does.
+	if bl := h.o.Status().Backlog; len(bl) != 1 || bl[0].ID != 2 {
+		t.Fatalf("backlog %+v, want only alice's public job", bl)
+	}
+}
+
+func TestMultiAccountPollsWithEachAccountsToken(t *testing.T) {
+	h := newHarnessGitHub(t, multiGitHub, func(c *config.Config) {
+		c.GitHub.Accounts[0].PollRepos = []string{"acme/app"}
+	})
+	h.o.pollOnce(context.Background())
+	if got := h.gh.tokenFor("GET /repos/acme/app/actions/runs"); got != "org-tok" {
+		t.Fatalf("acme polled with %q (paths %v)", got, h.gh.paths)
+	}
+	if got := h.gh.tokenFor("GET /repos/alice/api/actions/runs"); got != "user-tok" {
+		t.Fatalf("alice polled with %q", got)
+	}
+}
+
+func TestRunnerOfRemovedAccountIsStillDestroyed(t *testing.T) {
+	h := newHarnessGitHub(t, multiGitHub, nil)
+	ctx := context.Background()
+	h.o.JobQueued(github.Job{ID: 1, Labels: []string{"linux"}}, "alice/api")
+	h.o.schedule(ctx)
+	eventually(t, "booting", func() bool { in := h.instances(); return len(in) == 1 && in[0].State == StateBooting })
+	// Restart with only the org account configured.
+	h.cfg.GitHub.Accounts = h.cfg.GitHub.Accounts[:1]
+	pc, _ := proxmox.New(proxmox.Options{URL: h.o.cfg.Proxmox.URL, TokenID: "u@pve!t", TokenSecret: "s"})
+	o2 := New(h.cfg, pc, h.ghc[:1], h.o.log)
+	o2.startGrace = 0
+	o2.reconcileOnce(ctx)
+	in := o2.Status().Instances
+	if len(in) != 1 {
+		t.Fatalf("container not adopted: %+v", in)
+	}
+	h.pve.setStatus(in[0].VMID, "stopped")
+	o2.reconcileOnce(ctx)
+	if h.pve.count() != 0 || len(o2.Status().Instances) != 0 {
+		t.Fatalf("container of a removed account not destroyed: %d left", h.pve.count())
+	}
+	o2.mu.Lock()
+	n := len(o2.registered)
+	o2.mu.Unlock()
+	if n != 0 {
+		t.Fatalf("registrations of a removed account still tracked: %d", n)
+	}
+}
+
+// An event signed with one account's secret must not affect another account's
+// jobs or runners, even when it names their job IDs or runner names.
+func TestWebhookCannotTouchAnotherAccountsJobs(t *testing.T) {
+	h := newHarnessGitHub(t, multiGitHub, nil)
+	ctx := context.Background()
+	h.o.JobQueued(github.Job{ID: 7, Labels: []string{"linux"}}, "alice/api")
+	h.o.schedule(ctx)
+	eventually(t, "booting", func() bool { in := h.instances(); return len(in) == 1 && in[0].State == StateBooting })
+	runner := h.instances()[0]
+	h.o.JobQueued(github.Job{ID: 8, Labels: []string{"linux"}}, "alice/api")
+
+	srv := httptest.NewServer(h.o.WebhookHandler())
+	defer srv.Close()
+	send := func(secret, body string) {
+		req, _ := http.NewRequest("POST", srv.URL+"/webhook", strings.NewReader(body))
+		req.Header.Set("X-GitHub-Event", "workflow_job")
+		req.Header.Set("X-Hub-Signature-256", sign(secret, body))
+		resp, err := http.DefaultClient.Do(req)
+		if err != nil {
+			t.Fatal(err)
+		}
+		resp.Body.Close()
+	}
+	// Signed for acme, naming acme repos but alice's job IDs and runner.
+	send("acme-hook", `{"action":"completed","workflow_job":{"id":8},"repository":{"full_name":"acme/app","private":true}}`)
+	send("acme-hook", `{"action":"in_progress","workflow_job":{"id":99,"runner_name":"`+runner.RunnerName+`"},"repository":{"full_name":"acme/app","private":true}}`)
+	send("acme-hook", `{"action":"queued","workflow_job":{"id":9,"labels":["gpu"]},"repository":{"full_name":"acme/app","private":true}}`)
+	send("acme-hook", `{"action":"queued","workflow_job":{"id":10,"labels":["linux"]},"repository":{"full_name":"acme/app","private":true}}`)
+	send("alice-hook", `{"action":"queued","workflow_job":{"id":10,"labels":["linux"]},"repository":{"full_name":"alice/api","private":true}}`)
+
+	in := h.instances()[0]
+	if in.Busy || in.JobID != 7 || in.JobRepo != "alice/api" {
+		t.Fatalf("alice's runner was modified: %+v", in)
+	}
+	got := map[string]bool{}
+	for _, b := range h.o.Status().Backlog {
+		got[fmt.Sprintf("%s#%d", b.Repo, b.ID)] = true
+	}
+	for _, want := range []string{"alice/api#8", "acme/app#10", "alice/api#10"} {
+		if !got[want] {
+			t.Errorf("backlog %v lacks %s", got, want)
+		}
+	}
+}
+
+// An org runner may take a job of another repo in the org; a swap must move
+// the repository along with the job ID.
+func TestOrgSwapAcrossReposKeepsRepo(t *testing.T) {
+	h := newHarness(t, nil)
+	ctx := context.Background()
+	h.o.JobQueued(github.Job{ID: 1, Labels: []string{"linux"}}, "acme/app")
+	h.o.JobQueued(github.Job{ID: 2, Labels: []string{"linux"}}, "acme/web")
+	h.o.schedule(ctx)
+	eventually(t, "2 booting", func() bool {
+		in := h.instances()
+		return len(in) == 2 && in[0].State == StateBooting && in[1].State == StateBooting
+	})
+	var forApp Instance
+	for _, in := range h.instances() {
+		if in.JobID == 1 {
+			forApp = in
+		}
+	}
+	h.o.JobStarted(github.Job{ID: 2, RunnerName: forApp.RunnerName}, "acme/web")
+	if bl := h.o.Status().Backlog; len(bl) != 0 {
+		t.Fatalf("swap should not requeue, backlog %+v", bl)
+	}
+	for _, in := range h.instances() {
+		switch {
+		case in.RunnerName == forApp.RunnerName && (in.JobID != 2 || in.JobRepo != "acme/web"):
+			t.Fatalf("runner that took job 2: %+v", in)
+		case in.RunnerName != forApp.RunnerName && (in.JobID != 1 || in.JobRepo != "acme/app"):
+			t.Fatalf("swapped runner should now serve acme/app#1: %+v", in)
+		}
+	}
+}
+
+// State files written by the previous version (2) still load.
+func TestLoadVersion2State(t *testing.T) {
+	statePath := filepath.Join(t.TempDir(), "state.json")
+	os.WriteFile(statePath, []byte(`{"version":2,"instances":null,
+		"backlog":[{"id":5,"repo":"acme/app","profile":"default","added":"2026-12-30T10:00:00Z","attempts":0}],
+		"spawned":null,"done":{"4":"2026-12-30T10:00:00Z"},"registered":{}}`), 0o600)
+	h := newHarness(t, func(c *config.Config) { c.StateFile = statePath })
+	h.o.loadState()
+	if bl := h.o.Status().Backlog; len(bl) != 1 || bl[0].ID != 5 || bl[0].Repo != "acme/app" {
+		t.Fatalf("backlog not restored from a v2 state file: %+v", bl)
+	}
+	h.o.mu.Lock()
+	_, ok := h.o.backlog[keyOf("ACME/App", 5)]
+	h.o.mu.Unlock()
+	if !ok {
+		t.Fatal("restored job not keyed by repository")
+	}
+}
+
+func TestAccountRunnerGroupOverridesProfile(t *testing.T) {
+	h := newHarnessGitHub(t, `
+  api_url: %q
+  accounts:
+    - {org: acme, token: t1, webhook_secret: a, runner_group_id: 7}
+    - {org: other, token: t2, webhook_secret: b}`, nil)
+	h.o.JobQueued(github.Job{ID: 1, Labels: []string{"linux"}}, "acme/app")
+	h.o.JobQueued(github.Job{ID: 2, Labels: []string{"linux"}}, "other/app")
+	h.o.schedule(context.Background())
+	eventually(t, "2 registered", func() bool { return h.gh.count() == 2 })
+	h.gh.mu.Lock()
+	defer h.gh.mu.Unlock()
+	got := map[int64]bool{}
+	for _, g := range h.gh.groups {
+		got[g] = true
+	}
+	if !got[7] || !got[1] || len(got) != 2 {
+		t.Fatalf("runner groups sent: %v (want 7 for acme, 1 for other)", h.gh.groups)
+	}
+}
+
+// Upgrading from a version 2 state file keeps taken jobs taken and realigns
+// runners whose job was swapped by the old code.
+func TestMigrateV2StateKeepsJobsTaken(t *testing.T) {
+	statePath := filepath.Join(t.TempDir(), "state.json")
+	now := time.Now().UTC().Format(time.RFC3339)
+	os.WriteFile(statePath, []byte(`{"version":2,
+		"instances":[
+		  {"vmid":101,"node":"pve1","profile":"default","runner_name":"r1","runner_id":11,"job_id":4,"job_repo":"acme/app","scope":"orgs/acme","state":"running","busy":true,"created":"`+now+`","hostname":"ghr-101-aaaaaaaaaaaaaaaaaaaaaaaa","cloned":true},
+		  {"vmid":102,"node":"pve1","profile":"default","runner_name":"r2","runner_id":12,"job_id":1,"job_repo":"acme/web","scope":"orgs/acme","state":"running","created":"`+now+`","hostname":"ghr-102-bbbbbbbbbbbbbbbbbbbbbbbb","cloned":true}],
+		"backlog":null,
+		"spawned":[{"id":1,"repo":"acme/app","profile":"default","added":"`+now+`","spawned_at":"`+now+`"}],
+		"done":{"4":"`+now+`"},
+		"registered":{"11":{"since":"`+now+`","scope":"orgs/acme"}}}`), 0o600)
+	h := newHarness(t, func(c *config.Config) { c.StateFile = statePath })
+	h.o.loadState()
+	h.o.mu.Lock()
+	defer h.o.mu.Unlock()
+	busy, swapped := h.o.instances[101], h.o.instances[102]
+	if busy == nil || swapped == nil {
+		t.Fatalf("instances not restored: %v", h.o.instances)
+	}
+	// The busy runner's job finished: tearing it down must not requeue it.
+	h.o.requeueLocked(busy, "container stopped", false)
+	if len(h.o.backlog) != 0 {
+		t.Fatalf("finished job requeued after upgrade: %v", h.o.backlog)
+	}
+	// The swapped runner now serves acme/app#1, which stays spawned.
+	if swapped.JobRepo != "acme/app" || h.o.spawned[keyOf("acme/app", 1)] == nil {
+		t.Fatalf("swapped runner not realigned: repo %q, spawned %v", swapped.JobRepo, h.o.spawned)
+	}
+	if r, ok := h.o.registered[runnerKeyOf("orgs/acme", 11)]; !ok || r.ID != 11 {
+		t.Fatalf("registration not migrated: %v", h.o.registered)
+	}
+}
+
+// Runner IDs can repeat across orgs (or GitHub hosts): registrations of one
+// scope must not shadow or protect another scope's.
+func TestRegistrationsAreKeyedByScope(t *testing.T) {
+	h := newHarnessGitHub(t, `
+  api_url: %q
+  accounts:
+    - {org: acme, token: t1, webhook_secret: a}
+    - {org: other, token: t2, webhook_secret: b}`, nil)
+	old := time.Now().Add(-time.Hour)
+	h.gh.mu.Lock()
+	h.gh.runners[7] = &github.Runner{ID: 7, Name: "ghr-1-x", Status: "offline"}
+	h.gh.mu.Unlock()
+	h.o.mu.Lock()
+	h.o.registerLocked("orgs/acme", 7, old)
+	h.o.registerLocked("orgs/other", 7, old)
+	// acme's runner 7 is still in use by a container; other's is an orphan.
+	h.o.instances[500] = &Instance{VMID: 500, Node: "pve1", RunnerID: 7, Scope: "orgs/acme", State: StateRunning, Created: time.Now()}
+	n := len(h.o.registered)
+	h.o.mu.Unlock()
+	if n != 2 {
+		t.Fatalf("registrations with the same ID in two orgs collapsed: %d", n)
+	}
+	h.o.sweepScope(context.Background(), "orgs/other")
+	if !h.gh.sawPath("DELETE /orgs/other/actions/runners/7") {
+		t.Fatalf("other's orphan not swept: %v", h.gh.paths)
+	}
+	h.o.mu.Lock()
+	_, acmeKept := h.o.registered[runnerKeyOf("orgs/acme", 7)]
+	_, otherKept := h.o.registered[runnerKeyOf("orgs/other", 7)]
+	h.o.mu.Unlock()
+	if !acmeKept || otherKept {
+		t.Fatalf("after sweep: acme kept %v (want true), other kept %v (want false)", acmeKept, otherKept)
 	}
 }
