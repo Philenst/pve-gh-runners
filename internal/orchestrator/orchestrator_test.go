@@ -1287,3 +1287,163 @@ func TestRegistrationsAreKeyedByScope(t *testing.T) {
 		t.Fatalf("after sweep: acme kept %v (want true), other kept %v (want false)", acmeKept, otherKept)
 	}
 }
+
+// ---- cancelled jobs ----
+
+// pollHarness polls acme/app only (no webhooks), with max_runners 1 like a
+// small setup, and frees runners of vanished jobs without a grace period.
+func pollHarness(t *testing.T) *harness {
+	h := newHarnessGitHub(t, `{api_url: %q, repo: acme/app, token: x, poll_repos: [acme/app]}`, func(c *config.Config) {
+		c.MaxRunners = 1
+		c.Profiles[0].MaxRunners = 1
+		c.IdleTimeout = time.Hour
+	})
+	h.o.goneGrace = 0
+	return h
+}
+
+// A job cancelled while queued, after its runner came up (polling mode): the
+// runner's slot is freed on the next reconcile, not after idle_timeout, the
+// job is not requeued, and the next job gets a runner.
+func TestPollCancelledJobFreesItsRunner(t *testing.T) {
+	h := pollHarness(t)
+	ctx := context.Background()
+	in := bootOne(t, h, 1)
+	if code, _ := h.fetch(t, in.Hostname); code != 200 {
+		t.Fatal("fetch failed")
+	}
+	h.o.pollOnce(ctx)
+	h.o.pollOnce(ctx) // gone from two polls in a row // job 1 no longer queued (the fake lists no queued jobs)
+	h.o.JobQueued(github.Job{ID: 2, Labels: []string{"linux"}}, "acme/app")
+	h.o.reconcileOnce(ctx)
+	if h.pve.count() != 0 || len(h.instances()) != 0 {
+		t.Fatalf("runner of the cancelled job still holds the slot: %+v", h.instances())
+	}
+	if !h.gh.sawPath(fmt.Sprintf("DELETE /repos/acme/app/actions/runners/%d", in.RunnerID)) {
+		t.Fatal("runner not deregistered first")
+	}
+	bl := h.o.Status().Backlog
+	if len(bl) != 1 || bl[0].ID != 2 {
+		t.Fatalf("cancelled job requeued, or job 2 lost: %+v", bl)
+	}
+	h.o.schedule(ctx)
+	eventually(t, "job 2 gets the slot", func() bool { in := h.instances(); return len(in) == 1 && in[0].JobID == 2 })
+}
+
+// The same signal when the job started on its own runner: GitHub reports the
+// runner busy, so it is left alone.
+func TestPollStartedJobKeepsBusyRunner(t *testing.T) {
+	h := pollHarness(t)
+	ctx := context.Background()
+	in := bootOne(t, h, 1)
+	h.fetch(t, in.Hostname)
+	h.gh.mu.Lock()
+	h.gh.runners[in.RunnerID].Busy = true
+	h.gh.mu.Unlock()
+	h.o.pollOnce(ctx)
+	h.o.pollOnce(ctx) // gone from two polls in a row
+	h.o.reconcileOnce(ctx)
+	got := h.instances()
+	if len(got) != 1 || !got[0].Busy || h.pve.count() != 1 {
+		t.Fatalf("busy runner was touched: %+v", got)
+	}
+}
+
+// Polling mode: a job that ran to completion is not put back in the backlog
+// when its container is destroyed.
+func TestPollFinishedJobNotRequeued(t *testing.T) {
+	h := pollHarness(t)
+	ctx := context.Background()
+	in := bootOne(t, h, 1)
+	h.fetch(t, in.Hostname)
+	h.gh.mu.Lock()
+	h.gh.runners[in.RunnerID].Busy = true
+	h.gh.mu.Unlock()
+	h.o.pollOnce(ctx)
+	h.o.pollOnce(ctx) // gone from two polls in a row // job 1 started: no longer queued
+	h.gh.mu.Lock()
+	h.gh.runners[in.RunnerID].Busy = false
+	h.gh.mu.Unlock()
+	h.pve.setStatus(in.VMID, "stopped") // job done, container powered off
+	h.o.reconcileOnce(ctx)
+	if len(h.instances()) != 0 {
+		t.Fatal("container not reclaimed")
+	}
+	if bl := h.o.Status().Backlog; len(bl) != 0 {
+		t.Fatalf("finished job requeued: %+v", bl)
+	}
+}
+
+// Webhook mode: "completed" without a runner name (cancelled while queued)
+// frees the runner that was made for the job.
+func TestWebhookCancelledJobFreesItsRunner(t *testing.T) {
+	h := newHarness(t, nil)
+	h.o.goneGrace = 0
+	ctx := context.Background()
+	in := bootOne(t, h, 1)
+	h.fetch(t, in.Hostname)
+	h.o.JobCompleted(github.Job{ID: 1}, "acme/app")
+	h.o.reconcileOnce(ctx)
+	if len(h.instances()) != 0 || h.pve.count() != 0 {
+		t.Fatalf("runner of the cancelled job not freed: %+v", h.instances())
+	}
+	if bl := h.o.Status().Backlog; len(bl) != 0 {
+		t.Fatalf("cancelled job requeued: %+v", bl)
+	}
+}
+
+// A runner whose job went away is not removed during the grace period, so a
+// runner that was just assigned the job has time to report busy.
+func TestJobGoneGraceIsRespected(t *testing.T) {
+	h := newHarness(t, nil)
+	h.o.goneGrace = time.Hour
+	ctx := context.Background()
+	in := bootOne(t, h, 1)
+	h.fetch(t, in.Hostname)
+	h.o.JobCompleted(github.Job{ID: 1}, "acme/app")
+	h.o.reconcileOnce(ctx)
+	if len(h.instances()) != 1 {
+		t.Fatal("runner removed before the grace period")
+	}
+}
+
+// A swap gives the runner a job again: it must not be freed.
+func TestSwapClearsJobGone(t *testing.T) {
+	h := newHarness(t, nil)
+	h.o.goneGrace = 0
+	ctx := context.Background()
+	a := bootOne(t, h, 1)
+	b := bootOne(t, h, 2)
+	h.fetch(t, a.Hostname)
+	h.fetch(t, b.Hostname)
+	h.o.JobStarted(github.Job{ID: 2, RunnerName: a.RunnerName}, "acme/app") // a took b's job: b now serves 1
+	h.o.reconcileOnce(ctx)
+	found := false
+	for _, in := range h.instances() {
+		if in.RunnerName == b.RunnerName {
+			found = in.JobID == 1
+		}
+	}
+	if !found {
+		t.Fatalf("swapped runner was freed or not re-targeted: %+v", h.instances())
+	}
+}
+
+// One poll that misses a spawned job is not enough to treat it as gone: if
+// it is listed again, it stays spawned and its runner stays.
+func TestPollSingleMissDoesNotDropSpawnedJob(t *testing.T) {
+	h := pollHarness(t)
+	ctx := context.Background()
+	in := bootOne(t, h, 1)
+	h.fetch(t, in.Hostname)
+	h.o.pollOnce(ctx) // miss
+	h.o.JobQueued(github.Job{ID: 1, Labels: []string{"linux"}}, "acme/app")
+	h.o.mu.Lock()
+	k := keyOf("acme/app", 1)
+	_, done := h.o.done[k]
+	h.o.mu.Unlock()
+	h.o.reconcileOnce(ctx)
+	if done || len(h.instances()) != 1 {
+		t.Fatalf("job dropped after a single missed poll (done=%v, instances %+v)", done, h.instances())
+	}
+}

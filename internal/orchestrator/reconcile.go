@@ -59,6 +59,25 @@ func (o *Orchestrator) pollOnce(ctx context.Context) {
 			o.jobTakenLocked(id)
 		}
 	}
+	// Jobs we made a runner for that are no longer queued started (on that
+	// runner or another), finished or were cancelled. Without webhooks nothing
+	// else tells us: record them, so they are never requeued, and so a runner
+	// left without a job is freed soon instead of after idle_timeout. GitHub's
+	// listings can briefly miss a job, so it must be missing from two polls in
+	// a row: a job wrongly recorded as taken would never get another runner.
+	for id, b := range o.spawned {
+		if !polled[strings.ToLower(b.Repo)] || !b.SpawnedAt.Before(start) {
+			continue
+		}
+		if queued[id] {
+			b.Misses = 0
+			continue
+		}
+		if b.Misses++; b.Misses >= 2 {
+			o.log.Debug("job we made a runner for is no longer queued", "job", b.ID, "repo", b.Repo)
+			o.jobTakenLocked(id)
+		}
+	}
 }
 
 // pollAccount polls one account's repositories, recording the queued jobs it
@@ -201,7 +220,7 @@ func (o *Orchestrator) reconcileOnce(ctx context.Context) {
 	}
 
 	var kill []teardown
-	var idle []*Instance
+	var idle []idleRunner
 	o.mu.Lock()
 	for id, in := range o.instances {
 		if in.State == StateProvisioning || in.State == StateDraining {
@@ -227,13 +246,17 @@ func (o *Orchestrator) reconcileOnce(ctx context.Context) {
 		case in.State == StateBooting && now.Sub(in.Created) > o.cfg.BootTimeout:
 			kill = append(kill, teardown{in, "container did not fetch its JIT config in time", in.State, true, false})
 		case in.State == StateRunning && !in.Busy && now.Sub(in.Fetched) > o.cfg.IdleTimeout:
-			idle = append(idle, in)
+			idle = append(idle, idleRunner{in, "idle timeout"})
+		case in.State == StateRunning && !in.Busy && !in.jobGone.IsZero() &&
+			now.Sub(in.jobGone) > o.goneGrace && now.Sub(in.Fetched) > o.goneGrace:
+			idle = append(idle, idleRunner{in, "its job was cancelled or taken by another runner"})
 		}
 	}
 	o.mu.Unlock()
 
 	// Idle runners: ask GitHub whether they are busy before removing them.
-	for _, in := range idle {
+	for _, ir := range idle {
+		in := ir.in
 		if in.RunnerID == 0 {
 			kill = append(kill, teardown{in, "idle and unknown runner id", StateRunning, false, false})
 			continue
@@ -264,7 +287,7 @@ func (o *Orchestrator) reconcileOnce(ctx context.Context) {
 			delete(o.registered, runnerKeyOf(in.Scope, in.RunnerID))
 			in.RunnerID = 0
 			o.mu.Unlock()
-			kill = append(kill, teardown{in, "idle timeout", StateRunning, false, false})
+			kill = append(kill, teardown{in, ir.reason, StateRunning, false, false})
 		}
 	}
 
@@ -284,6 +307,11 @@ func (o *Orchestrator) reconcileOnce(ctx context.Context) {
 	}
 
 	o.sweepGitHubRunners(ctx)
+}
+
+type idleRunner struct {
+	in     *Instance
+	reason string
 }
 
 func stringOf(v any) string {

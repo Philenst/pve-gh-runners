@@ -106,7 +106,7 @@ type GitHubAccount struct {
 	// webhooks cannot reach the daemon. Also acts as a safety net for lost webhooks.
 	PollRepos []string `yaml:"poll_repos"`
 	// PollAllRepos polls every repository of the org/user (for a GitHub App:
-	// every repository it is installed on). Costs ~2 API calls per repo per poll.
+	// every repository it is installed on). Costs ~3 API calls per repo per poll.
 	PollAllRepos bool `yaml:"poll_all_repos"`
 	// AllowPublicRepos lets jobs from public repositories use these runners
 	// (anyone can open a pull request there). Off by default.

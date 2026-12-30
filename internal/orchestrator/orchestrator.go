@@ -48,6 +48,12 @@ const (
 	// defaultRefetchGrace: the same container may fetch its JIT config again for
 	// this long, in case the first response got lost.
 	defaultRefetchGrace = 2 * time.Minute
+	// jobGoneGrace: how long a runner whose job went away (cancelled, or taken
+	// by another runner) may stay idle before it is removed.
+	jobGoneGrace = 2 * time.Minute
+	// destroyTimeout bounds one teardown, so a Proxmox task that never ends
+	// cannot block the reconciler.
+	destroyTimeout = 5 * time.Minute
 )
 
 type Instance struct {
@@ -72,6 +78,10 @@ type Instance struct {
 	cloned     bool   // a container with our config exists at VMID (we may touch it)
 	prevState  State
 	jobAttempt int
+	// jobGone is when the job this runner was made for was taken by another
+	// runner, finished or cancelled. Unless it is busy, it is then removed
+	// after jobGoneGrace instead of idle_timeout.
+	jobGone time.Time
 }
 
 // jobKey identifies a job: its repository (lowercased) and ID. Keying jobs by
@@ -96,6 +106,9 @@ type backlogJob struct {
 	Attempts  int       `json:"attempts"`
 	NotBefore time.Time `json:"not_before,omitempty"`
 	SpawnedAt time.Time `json:"spawned_at,omitempty"`
+	// Misses counts consecutive successful polls of its repo that did not
+	// list this spawned job as queued.
+	Misses int `json:"misses,omitempty"`
 }
 
 type Orchestrator struct {
@@ -124,7 +137,7 @@ type Orchestrator struct {
 	saveMu     sync.Mutex
 	lastSaved  []byte
 
-	startGrace, refetchGrace time.Duration
+	startGrace, refetchGrace, goneGrace time.Duration
 
 	kick      chan struct{}
 	reconcile chan struct{}
@@ -158,6 +171,7 @@ func New(cfg *config.Config, pve *proxmox.Client, clients []*github.Client, log 
 		cloneMu:      map[int]*sync.Mutex{},
 		startGrace:   defaultStartGrace,
 		refetchGrace: defaultRefetchGrace,
+		goneGrace:    jobGoneGrace,
 		kick:         make(chan struct{}, 1),
 		reconcile:    make(chan struct{}, 1),
 		hostRe:       regexp.MustCompile(`^` + regexp.QuoteMeta(cfg.NamePrefix) + `-[0-9]+-[0-9a-f]{24}$`),
@@ -355,13 +369,13 @@ func (o *Orchestrator) JobStarted(j github.Job, repo string) {
 	for _, other := range o.instances {
 		// (A runner registered on one repo can only take that repo's jobs.)
 		if other != in && other.jobKey() == k && other.Scope == in.Scope && !other.Busy && other.State != StateDraining {
-			other.JobID, other.JobRepo = xID, xRepo
+			other.JobID, other.JobRepo, other.jobGone = xID, xRepo, time.Time{}
 			return
 		}
 	}
 	for other := range o.pending {
 		if other.jobKey() == k && other.Scope == in.Scope {
-			other.JobID, other.JobRepo = xID, xRepo
+			other.JobID, other.JobRepo, other.jobGone = xID, xRepo, time.Time{}
 			return
 		}
 	}
@@ -382,10 +396,25 @@ func (o *Orchestrator) JobCompleted(j github.Job, repo string) {
 	}
 }
 
+// jobTakenLocked records that job k no longer needs a runner: it started,
+// finished or was cancelled. Runners made for it that are not busy are
+// marked, so the reconciler frees their slot soon (after checking with GitHub
+// that they really are idle).
 func (o *Orchestrator) jobTakenLocked(k jobKey) {
 	delete(o.backlog, k)
 	delete(o.spawned, k)
-	o.done[k] = time.Now()
+	now := time.Now()
+	o.done[k] = now
+	for _, in := range o.instances {
+		if in.jobKey() == k && !in.Busy && in.jobGone.IsZero() {
+			in.jobGone = now
+		}
+	}
+	for in := range o.pending {
+		if in.jobKey() == k && in.jobGone.IsZero() {
+			in.jobGone = now
+		}
+	}
 }
 
 // ---------------------------------------------------------------- scheduler
@@ -878,6 +907,8 @@ func (o *Orchestrator) expireJITLocked() {
 // destroy removes the GitHub registration and, if we created it, the container.
 // Safe to call for partially provisioned instances.
 func (o *Orchestrator) destroy(ctx context.Context, in *Instance, reason string) {
+	ctx, cancel := context.WithTimeout(ctx, destroyTimeout)
+	defer cancel()
 	o.mu.Lock()
 	if in.State == StateDraining {
 		o.mu.Unlock()

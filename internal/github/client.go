@@ -438,44 +438,65 @@ func (c *Client) QueuedJobs(ctx context.Context, repo string) ([]Job, error) {
 	owner, name, _ := strings.Cut(repo, "/")
 	base := "/repos/" + url.PathEscape(owner) + "/" + url.PathEscape(name)
 	var jobs []Job
-	// Runs whose jobs are waiting on runners show up as "queued" or, for
-	// multi-job runs where some jobs already started, "in_progress".
+	// Runs whose jobs wait for runners are usually "queued" or, once some of
+	// their jobs started, "in_progress". But GitHub also leaves runs "pending"
+	// (for example after a cancelled run of the same concurrency group) or
+	// "waiting" while their jobs are already queued. So the newest runs are
+	// checked whatever their status, plus every queued / in_progress run.
+	var runIDs []int64
+	seen := map[int64]bool{}
+	type run struct {
+		ID     int64  `json:"id"`
+		Status string `json:"status"`
+	}
+	var newest struct {
+		WorkflowRuns []run `json:"workflow_runs"`
+	}
+	if err := c.do(ctx, http.MethodGet, base+"/actions/runs?per_page=100", nil, &newest); err != nil {
+		return nil, err
+	}
+	for _, r := range newest.WorkflowRuns {
+		if r.Status != "completed" && !seen[r.ID] {
+			seen[r.ID] = true
+			runIDs = append(runIDs, r.ID)
+		}
+	}
 	for _, st := range []string{"queued", "in_progress"} {
-		var runIDs []int64
 		for page := 1; page <= 10; page++ { // GitHub caps status-filtered results at 1000
 			var runs struct {
-				WorkflowRuns []struct {
-					ID int64 `json:"id"`
-				} `json:"workflow_runs"`
+				WorkflowRuns []run `json:"workflow_runs"`
 			}
 			p := fmt.Sprintf("%s/actions/runs?per_page=100&page=%d&status=%s", base, page, st)
 			if err := c.do(ctx, http.MethodGet, p, nil, &runs); err != nil {
 				return nil, err
 			}
 			for _, r := range runs.WorkflowRuns {
-				runIDs = append(runIDs, r.ID)
+				if !seen[r.ID] {
+					seen[r.ID] = true
+					runIDs = append(runIDs, r.ID)
+				}
 			}
 			if len(runs.WorkflowRuns) < 100 {
 				break
 			}
 		}
-		for _, runID := range runIDs {
-			for page := 1; page <= 10; page++ {
-				var js struct {
-					Jobs []Job `json:"jobs"`
+	}
+	for _, runID := range runIDs {
+		for page := 1; page <= 10; page++ {
+			var js struct {
+				Jobs []Job `json:"jobs"`
+			}
+			p := fmt.Sprintf("%s/actions/runs/%d/jobs?filter=latest&per_page=100&page=%d", base, runID, page)
+			if err := c.do(ctx, http.MethodGet, p, nil, &js); err != nil {
+				return nil, err
+			}
+			for _, j := range js.Jobs {
+				if j.Status == "queued" {
+					jobs = append(jobs, j)
 				}
-				p := fmt.Sprintf("%s/actions/runs/%d/jobs?filter=latest&per_page=100&page=%d", base, runID, page)
-				if err := c.do(ctx, http.MethodGet, p, nil, &js); err != nil {
-					return nil, err
-				}
-				for _, j := range js.Jobs {
-					if j.Status == "queued" {
-						jobs = append(jobs, j)
-					}
-				}
-				if len(js.Jobs) < 100 {
-					break
-				}
+			}
+			if len(js.Jobs) < 100 {
+				break
 			}
 		}
 	}

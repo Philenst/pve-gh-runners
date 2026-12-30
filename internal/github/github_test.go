@@ -8,11 +8,13 @@ import (
 	"encoding/base64"
 	"encoding/json"
 	"encoding/pem"
+	"fmt"
 	"net/http"
 	"net/http/httptest"
 	"os"
 	"path/filepath"
 	"strings"
+	"sync"
 	"testing"
 	"time"
 )
@@ -156,5 +158,56 @@ func TestCoversAndOwns(t *testing.T) {
 	}
 	if !repo.Owns("repos/bob/x") || repo.Owns("repos/bob/y") || repo.Owns("bogus") {
 		t.Error("repo Owns wrong")
+	}
+}
+
+// A queued job inside a "pending" run (seen in the field after cancelling a
+// run) must be found, and every run is inspected only once.
+func TestQueuedJobsIncludesPendingRuns(t *testing.T) {
+	var mu sync.Mutex
+	jobCalls := map[string]int{}
+	srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		mu.Lock()
+		defer mu.Unlock()
+		switch {
+		case r.URL.Path == "/repos/o/r/actions/runs":
+			runs := []map[string]any{}
+			switch r.URL.Query().Get("status") {
+			case "": // newest runs, any status
+				runs = append(runs,
+					map[string]any{"id": 1, "status": "pending"},
+					map[string]any{"id": 2, "status": "queued"},
+					map[string]any{"id": 3, "status": "completed"})
+			case "queued":
+				runs = append(runs, map[string]any{"id": 2, "status": "queued"})
+			}
+			json.NewEncoder(w).Encode(map[string]any{"workflow_runs": runs})
+		case strings.HasPrefix(r.URL.Path, "/repos/o/r/actions/runs/") && strings.HasSuffix(r.URL.Path, "/jobs"):
+			id := strings.Split(r.URL.Path, "/")[6]
+			jobCalls[id]++
+			jobs := map[string][]map[string]any{
+				"1": {{"id": 10, "status": "queued", "labels": []string{"self-hosted"}}},
+				"2": {{"id": 20, "status": "queued"}, {"id": 21, "status": "in_progress"}},
+			}[id]
+			json.NewEncoder(w).Encode(map[string]any{"jobs": jobs})
+		default:
+			w.WriteHeader(404)
+		}
+	}))
+	defer srv.Close()
+	c, _ := New(Options{APIURL: srv.URL, Repo: "o/r", Token: "x"})
+	jobs, err := c.QueuedJobs(context.Background(), "o/r")
+	if err != nil {
+		t.Fatal(err)
+	}
+	var ids []int64
+	for _, j := range jobs {
+		ids = append(ids, j.ID)
+	}
+	if fmt.Sprint(ids) != "[10 20]" {
+		t.Fatalf("queued jobs %v, want [10 20]", ids)
+	}
+	if jobCalls["1"] != 1 || jobCalls["2"] != 1 || jobCalls["3"] != 0 {
+		t.Fatalf("jobs listed per run: %v", jobCalls)
 	}
 }

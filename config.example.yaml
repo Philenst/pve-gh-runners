@@ -45,7 +45,7 @@ github:
   webhook_secret_file: /etc/pve-gh-runners/webhook-secret
 
   # Optional: also poll these repos for queued jobs. Use this instead of webhooks
-  # when GitHub cannot reach you; costs API rate limit (~2 calls/repo/interval).
+  # when GitHub cannot reach you; costs API rate limit (~3 calls/repo/interval, plus one per active run).
   # poll_repos: [my-org/app, my-org/infra]   # repos of this account, as owner/name
   # poll_all_repos: true   # poll every repo of the org/user (App: every repo it's installed on)
   # allow_public_repos: false   # jobs from public repos are ignored unless true
